@@ -142,6 +142,12 @@ SELECT rows_of(sql) > 0 FROM q WHERE id = 1;
 RESET pg_1cref.trace;
 RESET pg_1cref.enabled;
 
+-- Statistics are cached per backend and follow ANALYZE in the same session
+SELECT rows_of(sql) FROM q WHERE id = 12;
+UPDATE _accumrg20 SET _recorderrref = ref(0) WHERE _lineno <= 2500;
+ANALYZE _accumrg20;
+SELECT rows_of(sql) FROM q WHERE id = 12;
+
 DROP TABLE q;
 DROP FUNCTION rows_of(text), est_act(text);
 DROP TABLE _document21, _document22, _accumrg20, _inforg30;
