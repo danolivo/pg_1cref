@@ -70,8 +70,71 @@ typedef struct QState
 	PlannerInfo *root;
 	int			depth;
 	List	   *rels;			/* of RelFields */
+	List	   *sides;			/* of SideDist (estimate.c), built on demand */
+	List	   *pairs;			/* of PairCache (estimate.c), built on demand */
 	List	   *seen;			/* trace lines already emitted, of char * */
 } QState;
+
+/* ------------------------------------------------------------------------
+ * Recognised clauses and their groups (clsel.c, estimate.c)
+ * ------------------------------------------------------------------------
+ */
+typedef enum ColRole
+{
+	ROLE_NONE = 0,
+	ROLE_REF,
+	ROLE_KIND,
+	ROLE_TYPE,
+	ROLE_ID						/* "_idrref" of a target */
+} ColRole;
+
+#define NROLES	(ROLE_ID + 1)
+
+typedef enum ClauseOp
+{
+	OP_EQ,						/* col = const, or A.col = B.col */
+	OP_NE,						/* ref <> empty */
+	OP_ANY						/* col = ANY (const array) */
+} ClauseOp;
+
+/* one recognised clause */
+typedef struct ClauseItem
+{
+	Node	   *member;			/* the list member, as given */
+	ColRole		role;			/* role of the column on side A */
+	bool		join;
+	ClauseOp	op;
+	Index		rti;			/* restriction: the relation */
+	/* restriction values, decoded */
+	int			nkeys;
+	int64	   *keys;			/* kind or type keys (see estimate.c) */
+	bool		has_empty;		/* ref: the empty value is among the constants */
+	bool		has_filled;		/* ref: a non-empty value is among them */
+} ClauseItem;
+
+typedef struct ClauseGroup
+{
+	Index		rti_a;
+	PlanField  *fa;
+	Index		rti_b;			/* 0 for a restriction group */
+	PlanField  *fb;				/* NULL for a target or a restriction */
+	bool		to_target;		/* A.ref = T._idrref */
+	List	   *items;			/* of ClauseItem */
+	int			nroles[NROLES]; /* join clauses by column role */
+	int			nrestr[NROLES]; /* restrictions by column role */
+	/* set by the estimator */
+	List	   *released;		/* list members left to the server */
+	char	   *detail;			/* for the trace */
+} ClauseGroup;
+
+extern bool p1c_classify_item(QState *qs, Node *member, ClauseItem *it,
+							  Index *rti_a, PlanField **fa,
+							  Index *rti_b, PlanField **fb);
+extern int64 p1c_kind_key(const bytea *b);
+extern int64 p1c_type_key(const bytea *b);
+extern bool p1c_is_empty_ref(const bytea *b);
+extern Selectivity p1c_estimate_group(QState *qs, ClauseGroup *g, int varRelid,
+									  JoinType jointype, SpecialJoinInfo *sjinfo);
 
 extern bool p1c_enabled;
 extern bool p1c_trace;

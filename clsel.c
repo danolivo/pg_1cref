@@ -10,7 +10,8 @@
  *
  *	 join			A.ref = B.ref, A.kind = B.kind, A.type = B.type (the same
  *					column role of a field on both sides), A.ref = T._idrref
- *	 restriction	ref, kind or type of a field = const, <> const, = ANY(array)
+ *	 restriction	ref = const, ref <> empty, ref = ANY (array);
+ *					kind or type = const, = ANY (array)
  *
  * Groups: one per (field of A, field of B or target T) for join clauses, one
  * per field of A for restrictions.  In a parameterized-scan list (varRelid
@@ -18,13 +19,10 @@
  * the join group on the same field: get_parameterized_baserel_size() puts
  * the relation's restrictions and the join clauses into one list.
  *
- * Each group's estimate must depend only on its own clauses and the base
+ * Each group's estimate depends only on its own clauses and the base
  * relations of their Vars (see the spec, 6.4).  A group that cannot be
- * estimated stays in the list for the original function.
- *
- * This version estimates nothing yet: every group falls back, unless
- * pg_1cref.debug_group_sel forces a value.  pg_1cref.trace reports the
- * groups found, once per query.
+ * estimated stays in the list for the original function, and so do the
+ * clauses an estimator releases (a filled reference constant, say).
  *
  * Copyright (c) 2026, Andrei Lepikhov
  *
@@ -32,37 +30,17 @@
  */
 #include "postgres.h"
 
+#include "catalog/pg_type_d.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
+#include "utils/array.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/selfuncs.h"
 
 #include "pg_1cref.h"
-
-/* role of a column within a reference field */
-typedef enum ColRole
-{
-	ROLE_NONE = 0,
-	ROLE_REF,
-	ROLE_KIND,
-	ROLE_TYPE,
-	ROLE_ID						/* "_idrref" of a target */
-} ColRole;
-
-typedef struct ClauseGroup
-{
-	Index		rti_a;
-	PlanField  *fa;
-	Index		rti_b;			/* 0 for a restriction group */
-	PlanField  *fb;				/* NULL for a target or a restriction */
-	bool		to_target;		/* A.ref = T._idrref */
-	List	   *clauses;		/* list members taken, as given */
-	int			nroles[ROLE_ID + 1];	/* join clauses by column role */
-	int			nrestr[ROLE_ID + 1];	/* restrictions by column role */
-} ClauseGroup;
 
 static Var *
 strip_var(Node *n)
@@ -98,62 +76,66 @@ column_role(QState *qs, Var *v, PlanField **pf)
 	{
 		PlanField  *f = lfirst(lc);
 
-		*pf = f;
 		if (f->f.refatt == v->varattno)
+		{
+			*pf = f;
 			return ROLE_REF;
+		}
 		if (f->f.kindatt == v->varattno)
+		{
+			*pf = f;
 			return ROLE_KIND;
+		}
 		if (f->f.typeatt == v->varattno)
+		{
+			*pf = f;
 			return ROLE_TYPE;
+		}
 	}
-	*pf = NULL;
 	return ROLE_NONE;
 }
 
-static ClauseGroup *
-find_group(List *groups, Index rti_a, PlanField *fa, Index rti_b, PlanField *fb,
-		   bool to_target)
+/* decode one restriction constant into the item */
+static void
+add_value(ClauseItem *it, Datum value, int *cap)
 {
-	ListCell   *lc;
+	bytea	   *b = DatumGetByteaPP(value);
 
-	foreach(lc, groups)
+	if (it->role == ROLE_REF)
 	{
-		ClauseGroup *g = lfirst(lc);
-
-		if (g->rti_a == rti_a && g->fa == fa && g->rti_b == rti_b &&
-			g->fb == fb && g->to_target == to_target)
-			return g;
+		if (p1c_is_empty_ref(b))
+			it->has_empty = true;
+		else
+			it->has_filled = true;
+		return;
 	}
-	return NULL;
-}
-
-static ClauseGroup *
-get_group(List **groups, Index rti_a, PlanField *fa, Index rti_b, PlanField *fb,
-		  bool to_target)
-{
-	ClauseGroup *g = find_group(*groups, rti_a, fa, rti_b, fb, to_target);
-
-	if (g == NULL)
+	if (it->nkeys >= *cap)
 	{
-		g = palloc0(sizeof(ClauseGroup));
-		g->rti_a = rti_a;
-		g->fa = fa;
-		g->rti_b = rti_b;
-		g->fb = fb;
-		g->to_target = to_target;
-		*groups = lappend(*groups, g);
+		*cap = Max(4, *cap * 2);
+		it->keys = it->keys ? repalloc(it->keys, sizeof(int64) * *cap)
+			: palloc(sizeof(int64) * *cap);
 	}
-	return g;
+	it->keys[it->nkeys++] = it->role == ROLE_KIND ? p1c_kind_key(b) : p1c_type_key(b);
 }
 
 /*
- * Put one list member into a group, if it is a recognised clause.
+ * Recognise one list member.  For a join clause, (rti_a, fa) is the
+ * reference side and (rti_b, fb) the other one (fb NULL for a target); for
+ * a restriction rti_b is 0.  Sides of A.x = B.x are ordered by range table
+ * index, so A.x = B.x and B.x = A.x land in the same group.
  */
-static bool
-classify(QState *qs, Node *member, List **groups)
+bool
+p1c_classify_item(QState *qs, Node *member, ClauseItem *it,
+				  Index *rti_a, PlanField **fa, Index *rti_b, PlanField **fb)
 {
 	Node	   *clause = member;
 	RegProcedure fn;
+	int			cap = 0;
+
+	memset(it, 0, sizeof(ClauseItem));
+	it->member = member;
+	*rti_b = 0;
+	*fb = NULL;
 
 	if (IsA(clause, RestrictInfo))
 		clause = (Node *) ((RestrictInfo *) clause)->clause;
@@ -174,55 +156,71 @@ classify(QState *qs, Node *member, List **groups)
 
 		if (l && r)
 		{
-			ClauseGroup *g;
-
 			if (fn != F_BYTEAEQ || l->varno == r->varno)
 				return false;
 			rl = column_role(qs, l, &pl);
 			rr = column_role(qs, r, &pr);
 			if (rl == ROLE_NONE || rr == ROLE_NONE)
 				return false;
-
-			if (rl == ROLE_ID || rr == ROLE_ID)
+			it->join = true;
+			it->op = OP_EQ;
+			it->role = ROLE_REF;
+			if (rl == ROLE_ID && rr == ROLE_REF)
 			{
-				/* reference -> target */
-				if (rl == ROLE_ID && rr == ROLE_REF)
-					g = get_group(groups, r->varno, pr, l->varno, NULL, true);
-				else if (rr == ROLE_ID && rl == ROLE_REF)
-					g = get_group(groups, l->varno, pl, r->varno, NULL, true);
-				else
-					return false;
-				g->nroles[ROLE_REF]++;
+				*rti_a = r->varno;
+				*fa = pr;
+				*rti_b = l->varno;
+				return true;
+			}
+			if (rr == ROLE_ID && rl == ROLE_REF)
+			{
+				*rti_a = l->varno;
+				*fa = pl;
+				*rti_b = r->varno;
+				return true;
+			}
+			if (rl != rr || rl == ROLE_ID)
+				return false;
+			it->role = rl;
+			if (l->varno < r->varno)
+			{
+				*rti_a = l->varno;
+				*fa = pl;
+				*rti_b = r->varno;
+				*fb = pr;
 			}
 			else
 			{
-				/* the same column role of a field on both sides */
-				if (rl != rr)
-					return false;
-				if (l->varno < r->varno)
-					g = get_group(groups, l->varno, pl, r->varno, pr, false);
-				else
-					g = get_group(groups, r->varno, pr, l->varno, pl, false);
-				g->nroles[rl]++;
+				*rti_a = r->varno;
+				*fa = pr;
+				*rti_b = l->varno;
+				*fb = pl;
 			}
-			g->clauses = lappend(g->clauses, member);
 			return true;
 		}
 		else
 		{
 			Var		   *v = l ? l : r;
 			Node	   *c = strip_relabel(l ? lsecond(op->args) : linitial(op->args));
-			ColRole		role;
-			ClauseGroup *g;
 
-			if (v == NULL || !IsA(c, Const) || ((Const *) c)->constisnull)
+			if (v == NULL || c == NULL || !IsA(c, Const) || ((Const *) c)->constisnull)
 				return false;
-			role = column_role(qs, v, &pl);
-			if (role == ROLE_NONE || role == ROLE_ID)
+			it->role = column_role(qs, v, &pl);
+			if (it->role == ROLE_NONE || it->role == ROLE_ID)
 				return false;
-			g = get_group(groups, v->varno, pl, 0, NULL, false);
-			g->nrestr[role]++;
-			g->clauses = lappend(g->clauses, member);
+			add_value(it, ((Const *) c)->constvalue, &cap);
+			if (fn == F_BYTEANE)
+			{
+				/* only "reference <> empty": 1C's "field is filled" */
+				if (it->role != ROLE_REF || !it->has_empty)
+					return false;
+				it->op = OP_NE;
+			}
+			else
+				it->op = OP_EQ;
+			it->rti = v->varno;
+			*rti_a = v->varno;
+			*fa = pl;
 			return true;
 		}
 	}
@@ -232,21 +230,80 @@ classify(QState *qs, Node *member, List **groups)
 		Var		   *v = strip_var(linitial(sa->args));
 		Node	   *c = strip_relabel(lsecond(sa->args));
 		PlanField  *pf;
-		ColRole		role;
-		ClauseGroup *g;
+		ArrayType  *arr;
+		Datum	   *elems;
+		bool	   *nulls;
+		int			n;
 
 		if (!sa->useOr || get_opcode(sa->opno) != F_BYTEAEQ || v == NULL ||
-			!IsA(c, Const) || ((Const *) c)->constisnull)
+			c == NULL || !IsA(c, Const) || ((Const *) c)->constisnull)
 			return false;
-		role = column_role(qs, v, &pf);
-		if (role == ROLE_NONE || role == ROLE_ID)
+		it->role = column_role(qs, v, &pf);
+		if (it->role == ROLE_NONE || it->role == ROLE_ID)
 			return false;
-		g = get_group(groups, v->varno, pf, 0, NULL, false);
-		g->nrestr[role]++;
-		g->clauses = lappend(g->clauses, member);
+		arr = DatumGetArrayTypeP(((Const *) c)->constvalue);
+		if (ARR_ELEMTYPE(arr) != BYTEAOID)
+			return false;
+		deconstruct_array_builtin(arr, BYTEAOID, &elems, &nulls, &n);
+		for (int i = 0; i < n; i++)
+		{
+			if (!nulls[i])
+				add_value(it, elems[i], &cap);
+		}
+		it->op = OP_ANY;
+		it->rti = v->varno;
+		*rti_a = v->varno;
+		*fa = pf;
 		return true;
 	}
 	return false;
+}
+
+static ClauseGroup *
+get_group(List **groups, Index rti_a, PlanField *fa, Index rti_b, PlanField *fb,
+		  bool to_target)
+{
+	ListCell   *lc;
+	ClauseGroup *g;
+
+	foreach(lc, *groups)
+	{
+		g = lfirst(lc);
+		if (g->rti_a == rti_a && g->fa == fa && g->rti_b == rti_b &&
+			g->fb == fb && g->to_target == to_target)
+			return g;
+	}
+	g = palloc0(sizeof(ClauseGroup));
+	g->rti_a = rti_a;
+	g->fa = fa;
+	g->rti_b = rti_b;
+	g->fb = fb;
+	g->to_target = to_target;
+	*groups = lappend(*groups, g);
+	return g;
+}
+
+static void
+classify(QState *qs, Node *member, List **groups)
+{
+	ClauseItem	it;
+	ClauseItem *copy;
+	Index		rti_a,
+				rti_b;
+	PlanField  *fa,
+			   *fb;
+	ClauseGroup *g;
+
+	if (!p1c_classify_item(qs, member, &it, &rti_a, &fa, &rti_b, &fb))
+		return;
+	g = get_group(groups, rti_a, fa, rti_b, fb, it.join && fb == NULL);
+	if (it.join)
+		g->nroles[it.role]++;
+	else
+		g->nrestr[it.role]++;
+	copy = palloc(sizeof(ClauseItem));
+	memcpy(copy, &it, sizeof(ClauseItem));
+	g->items = lappend(g->items, copy);
 }
 
 /*
@@ -276,8 +333,8 @@ merge_restrictions(List *groups, int varRelid)
 			if ((jg->rti_a == rg->rti_a && jg->fa == rg->fa) ||
 				(!jg->to_target && jg->rti_b == rg->rti_a && jg->fb == rg->fa))
 			{
-				jg->clauses = list_concat(jg->clauses, rg->clauses);
-				for (int i = 0; i <= ROLE_ID; i++)
+				jg->items = list_concat(jg->items, rg->items);
+				for (int i = 0; i < NROLES; i++)
 					jg->nrestr[i] += rg->nrestr[i];
 				groups = foreach_delete_current(groups, lc);
 				break;
@@ -294,22 +351,20 @@ merge_restrictions(List *groups, int varRelid)
 static const char *
 rel_label(PlannerInfo *root, Index rti)
 {
-	RangeTblEntry *rte = planner_rt_fetch(rti, root);
-
-	return rte->eref ? rte->eref->aliasname : get_rel_name(rte->relid);
+	return planner_rt_fetch(rti, root)->eref->aliasname;
 }
 
 static void
-append_roles(StringInfo s, const int *n, const char *label)
+append_roles(StringInfo s, const int *n)
 {
-	static const char *names[] = {"", "ref", "kind", "type", "id"};
+	static const char *const names[] = {"", "ref", "kind", "type", "id"};
 	bool		any = false;
 
 	for (int i = ROLE_REF; i <= ROLE_TYPE; i++)
 	{
 		if (n[i] == 0)
 			continue;
-		appendStringInfo(s, "%s%s", any ? " " : (label ? label : ""), names[i]);
+		appendStringInfo(s, "%s%s", any ? " " : "", names[i]);
 		if (n[i] > 1)
 			appendStringInfo(s, "x%d", n[i]);
 		any = true;
@@ -341,24 +396,24 @@ trace_group(QState *qs, ClauseGroup *g, int varRelid, Selectivity s)
 	if (g->rti_b != 0)
 	{
 		appendStringInfoString(&buf, " join ");
-		append_roles(&buf, g->nroles, NULL);
+		append_roles(&buf, g->nroles);
 	}
 	if (g->nrestr[ROLE_REF] + g->nrestr[ROLE_KIND] + g->nrestr[ROLE_TYPE] > 0)
 	{
 		appendStringInfoString(&buf, g->rti_b != 0 ? ", restriction " : " restriction ");
-		append_roles(&buf, g->nrestr, NULL);
+		append_roles(&buf, g->nrestr);
 	}
 	if (varRelid > 0)
-		appendStringInfo(&buf, "; parameterized scan of %s", rel_label(root, varRelid));
-	appendStringInfo(&buf, "; group statistics %s",
-					 OidIsValid(g->fa->grpstat) ? "yes" : (g->fa->f.form == FORM_SINGLE ? "n/a" : "no"));
-	if (g->fb)
-		appendStringInfo(&buf, "/%s",
-						 OidIsValid(g->fb->grpstat) ? "yes" : (g->fb->f.form == FORM_SINGLE ? "n/a" : "no"));
+		appendStringInfo(&buf, "; param scan of %s", rel_label(root, varRelid));
 	if (s < 0)
-		appendStringInfoString(&buf, " -> fallback");
+		appendStringInfo(&buf, " -> fallback (%s)", g->detail ? g->detail : "?");
 	else
-		appendStringInfo(&buf, " -> %g", s);
+		appendStringInfo(&buf, " -> %.4g%s%s%s", s,
+						 g->detail ? " (" : "", g->detail ? g->detail : "",
+						 g->detail ? ")" : "");
+	if (g->released != NIL)
+		appendStringInfo(&buf, "; %d clause(s) left to the server",
+						 list_length(g->released));
 
 	foreach(lc, qs->seen)
 	{
@@ -376,20 +431,9 @@ trace_group(QState *qs, ClauseGroup *g, int varRelid, Selectivity s)
 }
 
 /* ------------------------------------------------------------------------
- * Estimation
+ * The detour
  * ------------------------------------------------------------------------
  */
-
-/* selectivity of a group, or -1 to leave it to the server */
-static Selectivity
-estimate_group(QState *qs, ClauseGroup *g, int varRelid, JoinType jointype,
-			   SpecialJoinInfo *sjinfo)
-{
-	if (p1c_debug_group_sel >= 0)
-		return p1c_debug_group_sel;
-	return -1;
-}
-
 Selectivity
 p1c_clauselist(PlannerInfo *root, List *clauses, int varRelid,
 			   JoinType jointype, SpecialJoinInfo *sjinfo,
@@ -408,7 +452,7 @@ p1c_clauselist(PlannerInfo *root, List *clauses, int varRelid,
 								   use_extended_stats);
 
 	foreach(lc, clauses)
-		(void) classify(qs, (Node *) lfirst(lc), &groups);
+		classify(qs, (Node *) lfirst(lc), &groups);
 	if (groups == NIL)
 		return p1c_orig_clauselist(root, clauses, varRelid, jointype, sjinfo,
 								   use_extended_stats);
@@ -417,14 +461,26 @@ p1c_clauselist(PlannerInfo *root, List *clauses, int varRelid,
 	foreach(lc, groups)
 	{
 		ClauseGroup *g = lfirst(lc);
-		Selectivity gs = estimate_group(qs, g, varRelid, jointype, sjinfo);
+		Selectivity gs;
+		ListCell   *lc2;
+
+		if (p1c_debug_group_sel >= 0)
+			gs = p1c_debug_group_sel;
+		else
+			gs = p1c_estimate_group(qs, g, varRelid, jointype, sjinfo);
 
 		if (p1c_trace)
 			trace_group(qs, g, varRelid, gs);
 		if (gs < 0)
 			continue;
 		s *= gs;
-		taken = list_concat(taken, g->clauses);
+		foreach(lc2, g->items)
+		{
+			Node	   *m = ((ClauseItem *) lfirst(lc2))->member;
+
+			if (!list_member_ptr(g->released, m))
+				taken = lappend(taken, m);
+		}
 	}
 
 	if (taken == NIL)
