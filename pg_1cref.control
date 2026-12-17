@@ -1,0 +1,6 @@
+# pg_1cref extension
+comment = 'FK-like selectivity for 1C:Enterprise reference clauses'
+default_version = '0.1'
+# no $libdir: lets dynamic_library_path find a library installed outside it
+module_pathname = 'pg_1cref'
+relocatable = false
