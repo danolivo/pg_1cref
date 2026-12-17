@@ -109,6 +109,17 @@ INSERT INTO q VALUES
 	$$SELECT 1 FROM _document22 d
 	  WHERE EXISTS (SELECT 1 FROM _accumrg20 r WHERE r._recorderrref = d._idrref)$$);
 
+-- A temporary table of one filled reference: no MCV list, no histogram
+CREATE TEMP TABLE tt1 (_q_000_f_000rref bytea);
+INSERT INTO tt1 VALUES (ref(7));
+ANALYZE tt1;
+
+INSERT INTO q VALUES
+ (18, 'kind only, next to another column: left to the server',
+	$$SELECT 1 FROM _accumrg20 r WHERE r._recordertref = '\x00000016' AND r._lineno > 10000$$),
+ (19, 'one filled reference of a temporary table = a register reference',
+	$$SELECT 1 FROM tt1 t JOIN _accumrg20 r ON r._fld21rref = t._q_000_f_000rref$$);
+
 -- The groups found while planning each query, and their estimates
 SET pg_1cref.trace = on;
 SELECT id, descr, rows_of(sql) > 0 AS planned FROM q ORDER BY id;
@@ -167,6 +178,6 @@ UPDATE _accumrg20 SET _recorderrref = ref(0) WHERE _lineno <= 2500;
 ANALYZE _accumrg20;
 SELECT rows_of(sql) FROM q WHERE id = 12;
 
-DROP TABLE q;
+DROP TABLE q, tt1;
 DROP FUNCTION rows_of(text), est_act(text);
 DROP TABLE _document21, _document22, _accumrg20, _inforg30;

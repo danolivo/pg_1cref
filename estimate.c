@@ -250,6 +250,8 @@ typedef struct StatEntry
 	double		stadistinct;
 	double		mcvsum;
 	double		pz;				/* share of the empty value, < 0 if not in MCV */
+	bool		have_hist;		/* a histogram of non-MCV values exists */
+	bool		hist_empty;		/* and its first bound is the empty value */
 	int			nall;			/* MCV values, the empty one included */
 	int			nmcv;			/* filled MCV values, sorted */
 	bytea	  **mcv_vals;
@@ -410,6 +412,22 @@ load_column(StatEntry *e)
 		pfree(items);
 		free_attstatsslot(&sl);
 	}
+
+	/*
+	 * The empty value is sixteen zero bytes, the least value of the column:
+	 * when the sample held it outside the MCV list, it is the histogram's
+	 * first bound.
+	 */
+	if (get_attstatsslot(&sl, tup, STATISTIC_KIND_HISTOGRAM, InvalidOid,
+						 ATTSTATSSLOT_VALUES))
+	{
+		if (sl.nvalues > 0)
+		{
+			e->have_hist = true;
+			e->hist_empty = p1c_is_empty_ref(DatumGetByteaPP(sl.values[0]));
+		}
+		free_attstatsslot(&sl);
+	}
 	ReleaseSysCache(tup);
 }
 
@@ -495,9 +513,19 @@ build_side(PlannerInfo *root, SideDist *d)
 	}
 	nd = Max(1.0, Min(nd, tuples));
 
-	/* the empty value outside the MCV list: a non-MCV value's share */
-	pz = e->pz >= 0 ? e->pz :
-		(nd > e->nall ? Max(0.0, 1.0 - e->colnull - e->mcvsum) / (nd - e->nall) : 0);
+	/*
+	 * The empty value outside the MCV list: a non-MCV value's share if the
+	 * histogram shows it, none otherwise.  Guessing it present without that
+	 * evidence turns the only value of a small column into the empty one: a
+	 * temporary table of one filled reference (no MCV list, no histogram)
+	 * would be all empty, and its join with a register estimated at zero.
+	 */
+	if (e->pz >= 0)
+		pz = e->pz;
+	else if (e->have_hist && e->hist_empty && nd > e->nall)
+		pz = Max(0.0, 1.0 - e->colnull - e->mcvsum) / (nd - e->nall);
+	else
+		pz = 0;
 	d->nd_filled = Max(1.0, nd - (pz > 0 ? 1 : 0));
 	d->nmcv = e->nmcv;
 	d->mcv_vals = e->mcv_vals;
@@ -1646,6 +1674,22 @@ est_restriction(QState *qs, ClauseGroup *g)
 	if (g->fa->f.form == FORM_SINGLE)
 	{
 		g->detail = "single-kind: column statistics";
+		return -1;
+	}
+
+	/*
+	 * A clause on one column of the field, the reference itself not
+	 * compared: the group statistics give what the server gets from that
+	 * column's MCV list.  Taking it out of the list adds nothing and costs
+	 * the server its way of combining it with the other clauses on the
+	 * relation (extended statistics; Tantor damps the product of
+	 * selectivities).  Kind and type together are estimated here: the group
+	 * statistics hold their joint distribution.
+	 */
+	if (g->nrestr[ROLE_REF] == 0 &&
+		(g->nrestr[ROLE_KIND] == 0 || g->nrestr[ROLE_TYPE] == 0))
+	{
+		g->detail = "one column, no reference clause";
 		return -1;
 	}
 	d = get_side(qs, g->rti_a, g->fa);
