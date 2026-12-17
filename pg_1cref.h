@@ -59,6 +59,7 @@ typedef struct RelFields
 {
 	Index		rti;
 	Oid			relid;
+	RelOptInfo *rel;			/* the planner's entry this was built for */
 	List	   *fields;			/* of PlanField */
 	AttrNumber	idatt;			/* unique "_idrref", or 0 */
 	bool		has_code;
@@ -150,6 +151,7 @@ extern QState *p1c_get_qstate(PlannerInfo *root, bool create);
 extern void p1c_bytea_operators(void);
 extern void p1c_stats_cleanup(void);
 extern RelFields *p1c_find_rel(QState *qs, Index rti);
+extern bool p1c_rel_alive(QState *qs, RelFields *rf);
 
 /* ------------------------------------------------------------------------
  * Detour of clauselist_selectivity_ext() (detour.c, clsel.c)

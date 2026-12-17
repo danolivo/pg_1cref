@@ -1000,8 +1000,9 @@ target_rows(QState *qs, int64 kind)
 	{
 		RelFields  *rf = lfirst(lc);
 
-		if (rf->idatt != 0 && rf->has_code && rf->code == kind)
-			return find_base_rel(qs->root, rf->rti)->tuples;
+		if (rf->idatt != 0 && rf->has_code && rf->code == kind &&
+			p1c_rel_alive(qs, rf))
+			return rf->rel->tuples;
 	}
 	relid = resolve_code((int32) kind);
 	return OidIsValid(relid) ? Max(0.0, rel_tuples(relid)) : 0;

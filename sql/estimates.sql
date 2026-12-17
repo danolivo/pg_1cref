@@ -135,6 +135,25 @@ RESET pg_1cref.trace;
 RESET enable_hashjoin;
 RESET enable_mergejoin;
 
+-- The planner starts over after removing a useless outer join: the removed
+-- target (_document22, nothing of it is used) must not be looked up any more
+-- when the reference = reference group asks for |T(22)|
+CREATE TABLE _inforg40 (_fld41tref bytea, _fld41rref bytea);
+INSERT INTO _inforg40 SELECT code(22), ref(100001 + i % 10000) FROM generate_series(1, 2000) i;
+SELECT pg_1cref_build('_inforg40');
+ANALYZE _inforg40;
+SELECT rows_of($$SELECT 1 FROM _accumrg20 r
+  JOIN _inforg40 k ON r._recordertref = k._fld41tref AND r._recorderrref = k._fld41rref
+  LEFT JOIN _document22 d ON d._idrref = r._recorderrref$$) > 0 AS planned;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SELECT rows_of($$SELECT 1 FROM _inforg40 k
+  JOIN _accumrg20 r ON r._recordertref = k._fld41tref AND r._recorderrref = k._fld41rref
+  LEFT JOIN _document22 d ON d._idrref = r._recorderrref$$) > 0 AS planned_param;
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+DROP TABLE _inforg40;
+
 -- Switched off: no groups, no trace
 SET pg_1cref.enabled = off;
 SET pg_1cref.trace = on;

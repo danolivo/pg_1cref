@@ -85,11 +85,43 @@ p1c_get_qstate(PlannerInfo *root, bool create)
 	return qs;
 }
 
+/*
+ * Is the planner's entry for this relation still the one we classified?
+ * query_planner() starts over after removing a useless outer join, a unique
+ * semijoin or a self join: simple_rel_array is rebuilt without the removed
+ * relation, so an entry from the first pass may refer to a relation that is
+ * gone.
+ */
+bool
+p1c_rel_alive(QState *qs, RelFields *rf)
+{
+	PlannerInfo *root = qs->root;
+
+	return rf != NULL && rf->rti < (Index) root->simple_rel_array_size &&
+		root->simple_rel_array[rf->rti] == rf->rel;
+}
+
 /* called for every Var of every clause list: O(1) */
 RelFields *
 p1c_find_rel(QState *qs, Index rti)
 {
-	return rti < (Index) qs->nbyrti ? qs->byrti[rti] : NULL;
+	RelFields  *rf = rti < (Index) qs->nbyrti ? qs->byrti[rti] : NULL;
+
+	return p1c_rel_alive(qs, rf) ? rf : NULL;
+}
+
+/*
+ * query_planner() restarted: everything derived from the first pass (the
+ * classified relations and the side and pair caches) is stale.
+ */
+static void
+reset_qstate(QState *qs)
+{
+	qs->rels = NIL;
+	if (qs->byrti)
+		memset(qs->byrti, 0, sizeof(RelFields *) * qs->nbyrti);
+	qs->sides = NIL;
+	qs->pairs = NIL;
 }
 
 Oid			p1c_bytea_eq_opr = InvalidOid;
@@ -286,6 +318,7 @@ p1c_get_relation_info(PlannerInfo *root, Oid relationObjectId,
 	rf = palloc0(sizeof(RelFields));
 	rf->rti = rel->relid;
 	rf->relid = relationObjectId;
+	rf->rel = rel;
 
 	r = table_open(relationObjectId, NoLock);	/* locked by the planner */
 	fields = find_ref_fields(r);
@@ -308,6 +341,10 @@ p1c_get_relation_info(PlannerInfo *root, Oid relationObjectId,
 	if (rf->fields != NIL || rf->idatt != 0)
 	{
 		QState	   *qs = p1c_get_qstate(root, true);
+
+		/* this relation was classified before: the planner started over */
+		if (rf->rti < (Index) qs->nbyrti && qs->byrti[rf->rti] != NULL)
+			reset_qstate(qs);
 
 		if (rf->rti >= (Index) qs->nbyrti)
 		{
