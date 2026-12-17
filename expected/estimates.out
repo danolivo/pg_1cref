@@ -92,6 +92,15 @@ INSERT INTO q VALUES
 	$$SELECT 1 FROM _inforg30 i
 	  WHERE EXISTS (SELECT 1 FROM _accumrg20 r WHERE r._fld22_type = i._fld31_type
 	    AND r._fld22_rtref = i._fld31_rtref AND r._fld22_rrref = i._fld31_rrref)$$);
+INSERT INTO q VALUES
+ (16, 'reference = reference, then the same reference -> target (one EC)',
+	$$SELECT 1 FROM _accumrg20 r JOIN _inforg30 i
+	  ON r._fld22_type = i._fld31_type AND r._fld22_rtref = i._fld31_rtref
+	 AND r._fld22_rrref = i._fld31_rrref
+	  JOIN _document22 d ON d._idrref = i._fld31_rrref$$),
+ (17, 'semi join, target outside',
+	$$SELECT 1 FROM _document22 d
+	  WHERE EXISTS (SELECT 1 FROM _accumrg20 r WHERE r._recorderrref = d._idrref)$$);
 -- The groups found while planning each query, and their estimates
 SET pg_1cref.trace = on;
 SELECT id, descr, rows_of(sql) > 0 AS planned FROM q ORDER BY id;
@@ -100,10 +109,10 @@ NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 0.01 (P_nz
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref, restriction kind; param scan of r -> 0.004 (P(restr) 0.4 * P_nz 0.5, |T| 50)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 0.01 (P_nz 0.5, |T| 50)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 0.01 (P_nz 0.5, |T| 50)
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> fallback (join type)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 1 (semi, T outside: nd_A 50, |T| 50)
 NOTICE:  pg_1cref: r._fld21rref -> d: join ref; param scan of d -> 0.016 (P_nz 0.8, |T| 50)
 NOTICE:  pg_1cref: r._fld21rref -> d: join ref -> 0.016 (P_nz 0.8, |T| 50)
-NOTICE:  pg_1cref: r._fld21rref -> d: join ref -> fallback (join type)
+NOTICE:  pg_1cref: r._fld21rref -> d: join ref -> 0.8 (semi, T outside: nd_A 40, |T| 50)
 NOTICE:  pg_1cref: r._fld21rref -> d: join ref -> 0.8 (P_nz 0.8, |T| 50)
 NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref kind type -> 0.3 (empty 0.3 + mcv 0 + rest 3.333e-05, kinds, types)
 NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref -> 0.6 (empty 0.6 + mcv 0 + rest 3.333e-05)
@@ -124,52 +133,69 @@ NOTICE:  pg_1cref: r._recorderrref: restriction ref; param scan of r -> 0.2 (gro
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 6e-05 (P_nz 0.6, |T| 10000)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 6e-05 (P_nz 0.6, |T| 10000)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 6e-05 (P_nz 0.6, |T| 10000)
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> fallback (join type)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 1 (semi, T outside: nd_A 10000, |T| 10000)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 0.6 (P_nz 0.6, |T| 10000)
 NOTICE:  pg_1cref: i._fld31_rrref: restriction ref -> 0.3333 (groups)
 NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref kind type -> 0.0001 (empty 0 + mcv 0 + rest 0.0001, kinds, types)
 NOTICE:  pg_1cref: i._fld31_rrref = r._fld22_rrref: join ref kind type -> 0.6667 (semi: empty 0.3333 + filled 0.3333, kinds, types)
 NOTICE:  pg_1cref: i._fld31_rrref = r._fld22_rrref: join ref kind type -> 0.3 (empty 0.3 + mcv 0 + rest 3.333e-05, kinds, types)
- id |                              descr                              | planned 
-----+-----------------------------------------------------------------+---------
-  1 | recorder -> target, kind restricted                             | t
-  2 | single-kind reference -> target                                 | t
-  3 | composite = composite, type, kind and id compared               | t
-  4 | composite = composite, id only                                  | t
-  5 | restrictions: filled references of a type                       | t
-  6 | restriction: kind IN list                                       | t
-  7 | OR: not taken                                                   | t
-  8 | no reference columns: not taken                                 | t
-  9 | semi join, target inside                                        | t
- 10 | anti join, target inside                                        | t
- 11 | filled constant: kind implied, the reference left to the server | t
- 12 | empty reference                                                 | t
- 13 | recorder -> the other target                                    | t
- 14 | composite = composite, one side restricted to filled            | t
- 15 | semi join reference = reference                                 | t
-(15 rows)
+NOTICE:  pg_1cref: r._fld22_rrref -> d: join ref; param scan of d -> 1e-05 (P_nz 0.1, |T| 10000)
+NOTICE:  pg_1cref: i._fld31_rrref -> d: join ref; param scan of d -> 3.333e-05 (P_nz 0.3333, |T| 10000)
+NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref kind type -> 0.3 (empty 0.3 + mcv 0 + rest 3.333e-05, kinds, types)
+NOTICE:  pg_1cref: r._fld22_rrref -> d: join ref -> 1e-05 (P_nz 0.1, |T| 10000)
+NOTICE:  pg_1cref: r._fld22_rrref -> d: join ref -> 0.1 (P_nz 0.1, |T| 10000)
+NOTICE:  pg_1cref: i._fld31_rrref -> d: join ref -> 3.333e-05 (P_nz 0.3333, |T| 10000)
+NOTICE:  pg_1cref: i._fld31_rrref -> d: join ref -> 0.3333 (P_nz 0.3333, |T| 10000)
+NOTICE:  pg_1cref: r._fld22_rrref -> d: join ref -> 1.111e-08 (P_nz 0.0001111, |T| 10000, equated below: P_nz 0.1 -> 0.0001111)
+NOTICE:  pg_1cref: r._fld22_rrref -> d: join ref -> 0.0001111 (P_nz 0.0001111, |T| 10000, equated below: P_nz 0.1 -> 0.0001111)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 1 (semi, T outside: nd_A 10000, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 6e-05 (P_nz 0.6, |T| 10000)
+ id |                               descr                               | planned 
+----+-------------------------------------------------------------------+---------
+  1 | recorder -> target, kind restricted                               | t
+  2 | single-kind reference -> target                                   | t
+  3 | composite = composite, type, kind and id compared                 | t
+  4 | composite = composite, id only                                    | t
+  5 | restrictions: filled references of a type                         | t
+  6 | restriction: kind IN list                                         | t
+  7 | OR: not taken                                                     | t
+  8 | no reference columns: not taken                                   | t
+  9 | semi join, target inside                                          | t
+ 10 | anti join, target inside                                          | t
+ 11 | filled constant: kind implied, the reference left to the server   | t
+ 12 | empty reference                                                   | t
+ 13 | recorder -> the other target                                      | t
+ 14 | composite = composite, one side restricted to filled              | t
+ 15 | semi join reference = reference                                   | t
+ 16 | reference = reference, then the same reference -> target (one EC) | t
+ 17 | semi join, target outside                                         | t
+(17 rows)
 
 RESET pg_1cref.trace;
 -- Estimated and actual rows
 SELECT id, descr, e.est, e.act FROM q, est_act(q.sql) e ORDER BY id;
- id |                              descr                              |   est    |   act    
-----+-----------------------------------------------------------------+----------+----------
-  1 | recorder -> target, kind restricted                             |     5000 |     5000
-  2 | single-kind reference -> target                                 |    20000 |    20000
-  3 | composite = composite, type, kind and id compared               | 22502500 | 22500300
-  4 | composite = composite, id only                                  | 45002500 | 45000300
-  5 | restrictions: filled references of a type                       |     2500 |     2500
-  6 | restriction: kind IN list                                       |    25000 |    25000
-  7 | OR: not taken                                                   |    24750 |    22500
-  8 | no reference columns: not taken                                 |        8 |        9
-  9 | semi join, target inside                                        |    15000 |    15000
- 10 | anti join, target inside                                        |    10000 |    10000
- 11 | filled constant: kind implied, the reference left to the server |      100 |      100
- 12 | empty reference                                                 |     5000 |     5000
- 13 | recorder -> the other target                                    |    15000 |    15000
- 14 | composite = composite, one side restricted to filled            |     2500 |      300
- 15 | semi join reference = reference                                 |     2000 |     1100
-(15 rows)
+ id |                               descr                               |   est    |   act    
+----+-------------------------------------------------------------------+----------+----------
+  1 | recorder -> target, kind restricted                               |     5000 |     5000
+  2 | single-kind reference -> target                                   |    20000 |    20000
+  3 | composite = composite, type, kind and id compared                 | 22502500 | 22500300
+  4 | composite = composite, id only                                    | 45002500 | 45000300
+  5 | restrictions: filled references of a type                         |     2500 |     2500
+  6 | restriction: kind IN list                                         |    25000 |    25000
+  7 | OR: not taken                                                     |    24750 |    22500
+  8 | no reference columns: not taken                                   |        8 |        9
+  9 | semi join, target inside                                          |    15000 |    15000
+ 10 | anti join, target inside                                          |    10000 |    10000
+ 11 | filled constant: kind implied, the reference left to the server   |      100 |      100
+ 12 | empty reference                                                   |     5000 |     5000
+ 13 | recorder -> the other target                                      |    15000 |    15000
+ 14 | composite = composite, one side restricted to filled              |     2500 |      300
+ 15 | semi join reference = reference                                   |     2000 |     1100
+ 16 | reference = reference, then the same reference -> target (one EC) |     2500 |      300
+ 17 | semi join, target outside                                         |    10000 |    10000
+(17 rows)
 
 -- The plumbing: a forced group selectivity replaces the group's clauses,
 -- restrictions included, and nothing else
@@ -196,7 +222,7 @@ NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 0.01 (P_nz
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref, restriction kind; param scan of r -> 0.004 (P(restr) 0.4 * P_nz 0.5, |T| 50)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 0.01 (P_nz 0.5, |T| 50)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 0.01 (P_nz 0.5, |T| 50)
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> fallback (join type)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 1 (semi, T outside: nd_A 50, |T| 50)
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Nested Loop
