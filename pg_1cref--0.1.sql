@@ -22,3 +22,15 @@ CREATE FUNCTION pg_1cref_fields(rel regclass,
 RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'pg_1cref_fields'
 LANGUAGE C STRICT VOLATILE;
+
+--
+-- Strict references of a table: single-kind reference columns whose target
+-- table is named in 1C's description of the database (table dbschema).
+-- Read once per backend; a change of structure is seen after a reconnect.
+--
+CREATE FUNCTION pg_1cref_strict_refs(rel regclass,
+                                     OUT attname text, OUT attnum int2,
+                                     OUT target regclass)
+RETURNS SETOF record
+AS 'MODULE_PATHNAME', 'pg_1cref_strict_refs'
+LANGUAGE C STRICT VOLATILE;

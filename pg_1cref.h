@@ -45,6 +45,25 @@ extern const char *ref_form_name(RefForm form);
 extern bool table_code(const char *relname, int32 *code);
 
 /* ------------------------------------------------------------------------
+ * Strict references (strictref.c): single-kind reference fields with the
+ * target table named by 1C's description of the database
+ * ------------------------------------------------------------------------
+ */
+typedef struct StrictRef
+{
+	AttrNumber	att;			/* the "...rref" column */
+	Oid			target;			/* the table it refers to */
+} StrictRef;
+
+typedef struct StrictRefs
+{
+	int			n;
+	StrictRef	refs[FLEXIBLE_ARRAY_MEMBER];
+} StrictRefs;
+
+extern const StrictRefs *p1c_strict_refs(Oid relid);
+
+/* ------------------------------------------------------------------------
  * Settings (pg_1cref.c)
  * ------------------------------------------------------------------------
  */
