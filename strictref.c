@@ -47,6 +47,8 @@
 
 #include "access/table.h"
 #include "access/tableam.h"
+#include "catalog/catalog.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_type_d.h"
 #include "executor/tuptable.h"
@@ -58,6 +60,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "storage/lmgr.h"
 #include "utils/snapmgr.h"
 
 #include "pg_1cref.h"
@@ -67,8 +70,8 @@ PG_FUNCTION_INFO_V1(pg_1cref_strict_refs);
 /* the index of dbschema */
 typedef struct SchemaRef
 {
-	char		column[NAMEDATALEN];
-	char		target[NAMEDATALEN];	/* base name of the target table */
+	char	   *column;
+	char	   *target;			/* base name of the target table */
 } SchemaRef;
 
 typedef struct SchemaEntry
@@ -87,7 +90,7 @@ typedef struct StrictEntry
 
 static MemoryContext strict_cxt = NULL;
 static HTAB *schema_index = NULL;
-static bool schema_tried = false;
+static bool schema_loaded = false;
 static Oid	schema_nsp = InvalidOid;
 static HTAB *strict_cache = NULL;
 static StrictRefs no_refs = {0};
@@ -101,7 +104,10 @@ typedef struct Cursor
 	const char *p;
 	const char *end;			/* the text is NUL-terminated at end */
 	bool		error;
+	int			depth;			/* of skipped lists */
 } Cursor;
+
+#define MAX_SKIP_DEPTH	64
 
 static void
 skip_ws(Cursor *c)
@@ -211,14 +217,20 @@ skip_value(Cursor *c)
 		read_str(c, dummy, 1);
 	else if (*c->p == '{')
 	{
-		c->p++;
-		if (at(c, '}'))
+		if (++c->depth > MAX_SKIP_DEPTH)
 		{
-			c->p++;
+			c->error = true;
 			return;
 		}
-		skip_value(c);
-		skip_rest(c);
+		c->p++;
+		if (at(c, '}'))
+			c->p++;
+		else
+		{
+			skip_value(c);
+			skip_rest(c);
+		}
+		c->depth--;
 	}
 	else
 	{
@@ -227,16 +239,16 @@ skip_value(Cursor *c)
 	}
 }
 
+/* lower(prefix || s || suffix), truncated to NAMEDATALEN - 1 bytes */
 static void
-lower_into(char *dst, int dstlen, const char *prefix, const char *s,
-		   const char *suffix)
+lower_into(char *dst, const char *prefix, const char *s, const char *suffix)
 {
-	char		buf[NAMEDATALEN * 2];
+	char		buf[NAMEDATALEN * 3];
 
 	snprintf(buf, sizeof(buf), "%s%s%s", prefix, s, suffix);
 	for (char *q = buf; *q; q++)
 		*q = pg_ascii_tolower((unsigned char) *q);
-	strlcpy(dst, buf, dstlen);
+	strlcpy(dst, buf, NAMEDATALEN);
 }
 
 /* {"R",0,0,"Reference298",3}: true if it is a reference to one kind */
@@ -289,8 +301,10 @@ read_field(Cursor *c, List **refs)
 	{
 		SchemaRef  *r = palloc(sizeof(SchemaRef));
 
-		lower_into(r->column, NAMEDATALEN, "_", name, "rref");
-		lower_into(r->target, NAMEDATALEN, "_", target, "");
+		r->column = palloc(NAMEDATALEN);
+		r->target = palloc(NAMEDATALEN);
+		lower_into(r->column, "_", name, "rref");
+		lower_into(r->target, "_", target, "");
 		*refs = lappend(*refs, r);
 	}
 }
@@ -311,7 +325,13 @@ add_table(const char *base, List *refs)
 	e->nrefs = list_length(refs);
 	e->refs = MemoryContextAlloc(strict_cxt, sizeof(SchemaRef) * e->nrefs);
 	foreach(lc, refs)
-		memcpy(&e->refs[i++], lfirst(lc), sizeof(SchemaRef));
+	{
+		SchemaRef  *r = lfirst(lc);
+
+		e->refs[i].column = MemoryContextStrdup(strict_cxt, r->column);
+		e->refs[i].target = MemoryContextStrdup(strict_cxt, r->target);
+		i++;
+	}
 }
 
 /* a table and its tabular sections */
@@ -356,13 +376,15 @@ read_table(Cursor *c, int depth)
 		char		mid[NAMEDATALEN * 2];
 
 		snprintf(mid, sizeof(mid), "%s_%s", owner, name);
-		lower_into(base, NAMEDATALEN, "_", mid, "");
-		lower_into(r->column, NAMEDATALEN, "_", owner, "_idrref");
-		lower_into(r->target, NAMEDATALEN, "_", owner, "");
+		lower_into(base, "_", mid, "");
+		r->column = palloc(NAMEDATALEN);
+		r->target = palloc(NAMEDATALEN);
+		lower_into(r->column, "_", owner, "_idrref");
+		lower_into(r->target, "_", owner, "");
 		refs = lappend(refs, r);
 	}
 	else
-		lower_into(base, NAMEDATALEN, "_", name, "");
+		lower_into(base, "_", name, "");
 	if (!c->error)
 		add_table(base, refs);
 
@@ -388,6 +410,7 @@ parse_schema(const char *text, int len)
 	c.p = text;
 	c.end = text + len;
 	c.error = false;
+	c.depth = 0;
 	if (len >= 3 && memcmp(text, "\xef\xbb\xbf", 3) == 0)
 		c.p += 3;
 	expect(&c, '{');
@@ -406,38 +429,56 @@ parse_schema(const char *text, int len)
 						MODULE_NAME, (long) (c.p - text))));
 }
 
-/* read dbschema of namespace nsp into the index, once per backend */
-static void
+/*
+ * Read dbschema of namespace nsp into the index.  Returns false when it
+ * cannot be read now (no active snapshot, the table is locked by someone
+ * else): the caller tries again later.  A namespace without dbschema is not
+ * a 1C database; the index stays empty and that is final only for it.
+ */
+static bool
 load_schema(Oid nsp)
 {
 	Oid			relid;
 	Relation	rel;
-	Snapshot	snap;
+	TupleDesc	desc;
+	AttrNumber	att;
 	TableScanDesc scan;
 	TupleTableSlot *slot;
 	MemoryContext tmp,
 				old;
 
-	schema_tried = true;
-	schema_nsp = nsp;
 	relid = get_relname_relid("dbschema", nsp);
-	if (!OidIsValid(relid))
-		return;
+	if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_RELATION)
+		return true;			/* nothing to read here */
+	if (!ActiveSnapshotSet())
+		return false;
+
+	/* do not wait in the planner: a configuration update may hold it */
+	if (!ConditionalLockRelationOid(relid, AccessShareLock))
+		return false;
 
 	tmp = AllocSetContextCreate(CurrentMemoryContext, MODULE_NAME " dbschema",
 								ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(tmp);
-	rel = table_open(relid, AccessShareLock);
-	if (RelationGetDescr(rel)->natts >= 1 &&
-		TupleDescAttr(RelationGetDescr(rel), 0)->atttypid == BYTEAOID)
+	rel = table_open(relid, NoLock);
+	desc = RelationGetDescr(rel);
+	att = InvalidAttrNumber;
+	for (int i = 0; i < desc->natts; i++)
 	{
-		snap = RegisterSnapshot(GetLatestSnapshot());
-		scan = table_beginscan(rel, snap, 0, NULL);
+		Form_pg_attribute a = TupleDescAttr(desc, i);
+
+		if (!a->attisdropped && a->atttypid == BYTEAOID &&
+			strcmp(NameStr(a->attname), "serializeddata") == 0)
+			att = a->attnum;
+	}
+	if (att != InvalidAttrNumber)
+	{
+		scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL);
 		slot = table_slot_create(rel, NULL);
 		if (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 		{
 			bool		isnull;
-			Datum		d = slot_getattr(slot, 1, &isnull);
+			Datum		d = slot_getattr(slot, att, &isnull);
 
 			if (!isnull)
 			{
@@ -452,11 +493,13 @@ load_schema(Oid nsp)
 		}
 		ExecDropSingleTupleTableSlot(slot);
 		table_endscan(scan);
-		UnregisterSnapshot(snap);
 	}
 	table_close(rel, AccessShareLock);
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(tmp);
+	schema_loaded = true;
+	schema_nsp = nsp;
+	return true;
 }
 
 /* ------------------------------------------------------------------------
@@ -506,19 +549,24 @@ resolve_target(const char *target, Oid nsp)
 	return OidIsValid(relid) ? relid : get_relname_relid(target, nsp);
 }
 
+/*
+ * The strict references of a permanent table, or NULL when they cannot be
+ * had now (the description could not be read yet): not to be cached.
+ */
 static StrictRefs *
-build_refs(Oid relid)
+build_refs(Oid relid, const char *relname, Oid nsp)
 {
-	char	   *relname = get_rel_name(relid);
-	Oid			nsp = get_rel_namespace(relid);
 	char		base[NAMEDATALEN];
 	SchemaEntry *e;
 	StrictRefs *r;
 
-	if (relname == NULL)
-		return &no_refs;
-	if (!schema_tried)
-		load_schema(nsp);
+	if (!schema_loaded)
+	{
+		if (!load_schema(nsp))
+			return NULL;
+		if (!schema_loaded)
+			return &no_refs;	/* no dbschema in this namespace */
+	}
 	if (nsp != schema_nsp)
 		return &no_refs;
 	base_name(relname, base);
@@ -545,11 +593,17 @@ build_refs(Oid relid)
 	return r;
 }
 
+/*
+ * The strict references of a table.  Cached attnums and target OIDs are not
+ * revalidated: a caller must look anything up by them tolerantly.
+ */
 const StrictRefs *
 p1c_strict_refs(Oid relid)
 {
 	StrictEntry *se;
 	StrictRefs *r;
+	char	   *relname;
+	Oid			nsp;
 	bool		found;
 
 	if (strict_cxt == NULL)
@@ -557,10 +611,20 @@ p1c_strict_refs(Oid relid)
 	se = hash_search(strict_cache, &relid, HASH_FIND, NULL);
 	if (se != NULL)
 		return se->refs;
-	if (get_rel_persistence(relid) == RELPERSISTENCE_TEMP)
+
+	relname = get_rel_name(relid);
+	if (relname == NULL)
+		return &no_refs;		/* no such relation */
+	nsp = get_rel_namespace(relid);
+	if (isAnyTempNamespace(nsp))
+		return &no_refs;		/* not described; not cached either */
+	if (IsCatalogNamespace(nsp) || IsToastNamespace(nsp))
+		r = &no_refs;
+	else
+		r = build_refs(relid, relname, nsp);
+	if (r == NULL)
 		return &no_refs;
 
-	r = build_refs(relid);
 	se = hash_search(strict_cache, &relid, HASH_ENTER, &found);
 	se->refs = r;
 	return r;
@@ -583,8 +647,11 @@ pg_1cref_strict_refs(PG_FUNCTION_ARGS)
 	{
 		Datum		values[3];
 		bool		nulls[3] = {false, false, false};
+		char	   *attname = get_attname(relid, r->refs[i].att, true);
 
-		values[0] = CStringGetTextDatum(get_attname(relid, r->refs[i].att, false));
+		if (attname == NULL)
+			continue;			/* dropped since it was cached */
+		values[0] = CStringGetTextDatum(attname);
 		values[1] = Int16GetDatum(r->refs[i].att);
 		values[2] = ObjectIdGetDatum(r->refs[i].target);
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
