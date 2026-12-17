@@ -1,8 +1,7 @@
 --
--- Clause groups and the plumbing of the detour.  No estimator is
--- implemented yet: every group falls back to the server's own estimate,
--- unless pg_1cref.debug_group_sel forces one.  Absolute estimates of the
--- server are not printed, so the output does not depend on its estimator.
+-- Clause groups, their estimates, and the plumbing of the detour.  Where a
+-- group falls back, the server's own estimate shows up in the output: this
+-- expected file is for the Tantor SE 1C 18 binary.
 --
 SET max_parallel_workers_per_gather = 0;
 
@@ -45,14 +44,13 @@ BEGIN
 	RETURN (p->0->'Plan'->>'Plan Rows')::float8;
 END $$;
 
--- the same estimate with the module switched off
-CREATE FUNCTION rows_off(q text) RETURNS float8 LANGUAGE plpgsql AS $$
-DECLARE r float8;
+-- estimated and actual rows of the top node
+CREATE FUNCTION est_act(q text, OUT est float8, OUT act float8) LANGUAGE plpgsql AS $$
+DECLARE p json;
 BEGIN
-	PERFORM set_config('pg_1cref.enabled', 'off', true);
-	r := rows_of(q);
-	PERFORM set_config('pg_1cref.enabled', 'on', true);
-	RETURN r;
+	EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF, FORMAT JSON) ' || q INTO p;
+	est := (p->0->'Plan'->>'Plan Rows')::float8;
+	act := (p->0->'Plan'->>'Actual Rows')::float8;
 END $$;
 
 CREATE TABLE q (id int, descr text, sql text);
@@ -77,15 +75,37 @@ INSERT INTO q VALUES
 	$$SELECT 1 FROM _accumrg20 r
 	  WHERE r._fld22_rrref = '\x00000000000000000000000000000000' OR r._fld22_type = '\x01'$$),
  (8, 'no reference columns: not taken',
-	$$SELECT 1 FROM _document21 d WHERE d._number < 10$$);
+	$$SELECT 1 FROM _document21 d WHERE d._number < 10$$),
+ (9, 'semi join, target inside',
+	$$SELECT 1 FROM _accumrg20 r
+	  WHERE EXISTS (SELECT 1 FROM _document22 d WHERE d._idrref = r._recorderrref)$$),
+ (10, 'anti join, target inside',
+	$$SELECT 1 FROM _accumrg20 r
+	  WHERE NOT EXISTS (SELECT 1 FROM _document22 d WHERE d._idrref = r._recorderrref)$$),
+ (11, 'filled constant: kind implied, the reference left to the server',
+	$$SELECT 1 FROM _accumrg20 r
+	  WHERE r._recordertref = '\x00000015' AND r._recorderrref = '\x00000000000000000000000000000007'$$),
+ (12, 'empty reference',
+	$$SELECT 1 FROM _accumrg20 r WHERE r._recorderrref = '\x00000000000000000000000000000000'$$),
+ (13, 'recorder -> the other target',
+	$$SELECT 1 FROM _document22 d JOIN _accumrg20 r ON r._recorderrref = d._idrref$$),
+ (14, 'composite = composite, one side restricted to filled',
+	$$SELECT 1 FROM _accumrg20 r JOIN _inforg30 i
+	  ON r._fld22_type = i._fld31_type AND r._fld22_rtref = i._fld31_rtref
+	 AND r._fld22_rrref = i._fld31_rrref
+	  WHERE i._fld31_rrref <> '\x00000000000000000000000000000000'$$),
+ (15, 'semi join reference = reference',
+	$$SELECT 1 FROM _inforg30 i
+	  WHERE EXISTS (SELECT 1 FROM _accumrg20 r WHERE r._fld22_type = i._fld31_type
+	    AND r._fld22_rtref = i._fld31_rtref AND r._fld22_rrref = i._fld31_rrref)$$);
 
--- The groups found while planning each query
+-- The groups found while planning each query, and their estimates
 SET pg_1cref.trace = on;
 SELECT id, descr, rows_of(sql) > 0 AS planned FROM q ORDER BY id;
 RESET pg_1cref.trace;
 
--- Every group falls back: the estimates are exactly the server's own
-SELECT id, rows_of(sql) = rows_off(sql) AS unchanged FROM q ORDER BY id;
+-- Estimated and actual rows
+SELECT id, descr, e.est, e.act FROM q, est_act(q.sql) e ORDER BY id;
 
 -- The plumbing: a forced group selectivity replaces the group's clauses,
 -- restrictions included, and nothing else
@@ -113,5 +133,5 @@ RESET pg_1cref.trace;
 RESET pg_1cref.enabled;
 
 DROP TABLE q;
-DROP FUNCTION rows_of(text), rows_off(text);
+DROP FUNCTION rows_of(text), est_act(text);
 DROP TABLE _document21, _document22, _accumrg20, _inforg30;

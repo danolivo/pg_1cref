@@ -244,7 +244,7 @@ p1c_classify_item(QState *qs, Node *member, ClauseItem *it,
 		arr = DatumGetArrayTypeP(((Const *) c)->constvalue);
 		if (ARR_ELEMTYPE(arr) != BYTEAOID)
 			return false;
-		deconstruct_array_builtin(arr, BYTEAOID, &elems, &nulls, &n);
+		deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
 		for (int i = 0; i < n; i++)
 		{
 			if (!nulls[i])
