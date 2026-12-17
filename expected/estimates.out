@@ -1,8 +1,7 @@
 --
--- Clause groups and the plumbing of the detour.  No estimator is
--- implemented yet: every group falls back to the server's own estimate,
--- unless pg_1cref.debug_group_sel forces one.  Absolute estimates of the
--- server are not printed, so the output does not depend on its estimator.
+-- Clause groups, their estimates, and the plumbing of the detour.  Where a
+-- group falls back, the server's own estimate shows up in the output: this
+-- expected file is for the Tantor SE 1C 18 binary.
 --
 SET max_parallel_workers_per_gather = 0;
 CREATE TABLE _document21 (_idrref bytea PRIMARY KEY, _number int);
@@ -40,14 +39,13 @@ BEGIN
 	EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
 	RETURN (p->0->'Plan'->>'Plan Rows')::float8;
 END $$;
--- the same estimate with the module switched off
-CREATE FUNCTION rows_off(q text) RETURNS float8 LANGUAGE plpgsql AS $$
-DECLARE r float8;
+-- estimated and actual rows of the top node
+CREATE FUNCTION est_act(q text, OUT est float8, OUT act float8) LANGUAGE plpgsql AS $$
+DECLARE p json;
 BEGIN
-	PERFORM set_config('pg_1cref.enabled', 'off', true);
-	r := rows_of(q);
-	PERFORM set_config('pg_1cref.enabled', 'on', true);
-	RETURN r;
+	EXECUTE 'EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF, FORMAT JSON) ' || q INTO p;
+	est := (p->0->'Plan'->>'Plan Rows')::float8;
+	act := (p->0->'Plan'->>'Actual Rows')::float8;
 END $$;
 CREATE TABLE q (id int, descr text, sql text);
 INSERT INTO q VALUES
@@ -71,47 +69,107 @@ INSERT INTO q VALUES
 	$$SELECT 1 FROM _accumrg20 r
 	  WHERE r._fld22_rrref = '\x00000000000000000000000000000000' OR r._fld22_type = '\x01'$$),
  (8, 'no reference columns: not taken',
-	$$SELECT 1 FROM _document21 d WHERE d._number < 10$$);
--- The groups found while planning each query
+	$$SELECT 1 FROM _document21 d WHERE d._number < 10$$),
+ (9, 'semi join, target inside',
+	$$SELECT 1 FROM _accumrg20 r
+	  WHERE EXISTS (SELECT 1 FROM _document22 d WHERE d._idrref = r._recorderrref)$$),
+ (10, 'anti join, target inside',
+	$$SELECT 1 FROM _accumrg20 r
+	  WHERE NOT EXISTS (SELECT 1 FROM _document22 d WHERE d._idrref = r._recorderrref)$$),
+ (11, 'filled constant: kind implied, the reference left to the server',
+	$$SELECT 1 FROM _accumrg20 r
+	  WHERE r._recordertref = '\x00000015' AND r._recorderrref = '\x00000000000000000000000000000007'$$),
+ (12, 'empty reference',
+	$$SELECT 1 FROM _accumrg20 r WHERE r._recorderrref = '\x00000000000000000000000000000000'$$),
+ (13, 'recorder -> the other target',
+	$$SELECT 1 FROM _document22 d JOIN _accumrg20 r ON r._recorderrref = d._idrref$$),
+ (14, 'composite = composite, one side restricted to filled',
+	$$SELECT 1 FROM _accumrg20 r JOIN _inforg30 i
+	  ON r._fld22_type = i._fld31_type AND r._fld22_rtref = i._fld31_rtref
+	 AND r._fld22_rrref = i._fld31_rrref
+	  WHERE i._fld31_rrref <> '\x00000000000000000000000000000000'$$),
+ (15, 'semi join reference = reference',
+	$$SELECT 1 FROM _inforg30 i
+	  WHERE EXISTS (SELECT 1 FROM _accumrg20 r WHERE r._fld22_type = i._fld31_type
+	    AND r._fld22_rtref = i._fld31_rtref AND r._fld22_rrref = i._fld31_rrref)$$);
+-- The groups found while planning each query, and their estimates
 SET pg_1cref.trace = on;
 SELECT id, descr, rows_of(sql) > 0 AS planned FROM q ORDER BY id;
-NOTICE:  pg_1cref: r._recorderrref: restriction kind; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref; parameterized scan of d; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref, restriction kind; parameterized scan of r; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref; parameterized scan of r; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._fld21rref -> d: join ref; parameterized scan of d; group statistics n/a -> fallback
-NOTICE:  pg_1cref: r._fld21rref -> d: join ref; group statistics n/a -> fallback
-NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref kind type; group statistics yes/yes -> fallback
-NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref; group statistics yes/yes -> fallback
-NOTICE:  pg_1cref: r._fld22_rrref: restriction ref type; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref: restriction kind; group statistics yes -> fallback
- id |                       descr                       | planned 
-----+---------------------------------------------------+---------
-  1 | recorder -> target, kind restricted               | t
-  2 | single-kind reference -> target                   | t
-  3 | composite = composite, type, kind and id compared | t
-  4 | composite = composite, id only                    | t
-  5 | restrictions: filled references of a type         | t
-  6 | restriction: kind IN list                         | t
-  7 | OR: not taken                                     | t
-  8 | no reference columns: not taken                   | t
-(8 rows)
+NOTICE:  pg_1cref: r._recorderrref: restriction kind -> 0.4 (groups)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 0.01 (P_nz 0.5, |T| 50)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref, restriction kind; param scan of r -> 0.004 (P(restr) 0.4 * P_nz 0.5, |T| 50)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 0.01 (P_nz 0.5, |T| 50)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 0.01 (P_nz 0.5, |T| 50)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> fallback (join type)
+NOTICE:  pg_1cref: r._fld21rref -> d: join ref; param scan of d -> 0.016 (P_nz 0.8, |T| 50)
+NOTICE:  pg_1cref: r._fld21rref -> d: join ref -> 0.016 (P_nz 0.8, |T| 50)
+NOTICE:  pg_1cref: r._fld21rref -> d: join ref -> fallback (join type)
+NOTICE:  pg_1cref: r._fld21rref -> d: join ref -> 0.8 (P_nz 0.8, |T| 50)
+NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref kind type -> 0.3 (empty 0.3 + mcv 0 + rest 3.333e-05, kinds, types)
+NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref -> 0.6 (empty 0.6 + mcv 0 + rest 3.333e-05)
+NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref -> 1 (semi: empty 0.9 + filled 0.1)
+NOTICE:  pg_1cref: r._fld22_rrref: restriction ref type -> 0.1 (groups)
+NOTICE:  pg_1cref: r._recorderrref: restriction kind -> 1 (groups)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 0.6 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 0.6 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref: restriction ref kind -> 1 (groups); 1 clause(s) left to the server
+NOTICE:  pg_1cref: r._recorderrref: restriction ref; param scan of r -> fallback (filled constant); 1 clause(s) left to the server
+NOTICE:  pg_1cref: r._recorderrref: restriction ref -> 0.2 (groups)
+NOTICE:  pg_1cref: r._recorderrref: restriction ref; param scan of r -> 0.2 (groups)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> fallback (join type)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 0.6 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: i._fld31_rrref: restriction ref -> 0.3333 (groups)
+NOTICE:  pg_1cref: r._fld22_rrref = i._fld31_rrref: join ref kind type -> 0.0001 (empty 0 + mcv 0 + rest 0.0001, kinds, types)
+NOTICE:  pg_1cref: i._fld31_rrref = r._fld22_rrref: join ref kind type -> 0.6667 (semi: empty 0.3333 + filled 0.3333, kinds, types)
+NOTICE:  pg_1cref: i._fld31_rrref = r._fld22_rrref: join ref kind type -> 0.3 (empty 0.3 + mcv 0 + rest 3.333e-05, kinds, types)
+ id |                              descr                              | planned 
+----+-----------------------------------------------------------------+---------
+  1 | recorder -> target, kind restricted                             | t
+  2 | single-kind reference -> target                                 | t
+  3 | composite = composite, type, kind and id compared               | t
+  4 | composite = composite, id only                                  | t
+  5 | restrictions: filled references of a type                       | t
+  6 | restriction: kind IN list                                       | t
+  7 | OR: not taken                                                   | t
+  8 | no reference columns: not taken                                 | t
+  9 | semi join, target inside                                        | t
+ 10 | anti join, target inside                                        | t
+ 11 | filled constant: kind implied, the reference left to the server | t
+ 12 | empty reference                                                 | t
+ 13 | recorder -> the other target                                    | t
+ 14 | composite = composite, one side restricted to filled            | t
+ 15 | semi join reference = reference                                 | t
+(15 rows)
 
 RESET pg_1cref.trace;
--- Every group falls back: the estimates are exactly the server's own
-SELECT id, rows_of(sql) = rows_off(sql) AS unchanged FROM q ORDER BY id;
- id | unchanged 
-----+-----------
-  1 | t
-  2 | t
-  3 | t
-  4 | t
-  5 | t
-  6 | t
-  7 | t
-  8 | t
-(8 rows)
+-- Estimated and actual rows
+SELECT id, descr, e.est, e.act FROM q, est_act(q.sql) e ORDER BY id;
+ id |                              descr                              |   est    |   act    
+----+-----------------------------------------------------------------+----------+----------
+  1 | recorder -> target, kind restricted                             |     5000 |     5000
+  2 | single-kind reference -> target                                 |    20000 |    20000
+  3 | composite = composite, type, kind and id compared               | 22502500 | 22500300
+  4 | composite = composite, id only                                  | 45002500 | 45000300
+  5 | restrictions: filled references of a type                       |     2500 |     2500
+  6 | restriction: kind IN list                                       |    25000 |    25000
+  7 | OR: not taken                                                   |    24750 |    22500
+  8 | no reference columns: not taken                                 |        8 |        9
+  9 | semi join, target inside                                        |    15000 |    15000
+ 10 | anti join, target inside                                        |    10000 |    10000
+ 11 | filled constant: kind implied, the reference left to the server |      100 |      100
+ 12 | empty reference                                                 |     5000 |     5000
+ 13 | recorder -> the other target                                    |    15000 |    15000
+ 14 | composite = composite, one side restricted to filled            |     2500 |      300
+ 15 | semi join reference = reference                                 |     2000 |     1100
+(15 rows)
 
 -- The plumbing: a forced group selectivity replaces the group's clauses,
 -- restrictions included, and nothing else
@@ -133,20 +191,23 @@ SET pg_1cref.trace = on;
 EXPLAIN (COSTS OFF)
 SELECT 1 FROM _document21 d JOIN _accumrg20 r ON r._recorderrref = d._idrref
 WHERE r._recordertref = '\x00000015' AND d._number < 3;
-NOTICE:  pg_1cref: r._recorderrref: restriction kind; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref; parameterized scan of d; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref, restriction kind; parameterized scan of r; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref; parameterized scan of r; group statistics yes -> fallback
-NOTICE:  pg_1cref: r._recorderrref -> d: join ref; group statistics yes -> fallback
-                             QUERY PLAN                              
----------------------------------------------------------------------
+NOTICE:  pg_1cref: r._recorderrref: restriction kind -> 0.4 (groups)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 0.01 (P_nz 0.5, |T| 50)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref, restriction kind; param scan of r -> 0.004 (P(restr) 0.4 * P_nz 0.5, |T| 50)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 0.01 (P_nz 0.5, |T| 50)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 0.01 (P_nz 0.5, |T| 50)
+NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> fallback (join type)
+                          QUERY PLAN                           
+---------------------------------------------------------------
  Nested Loop
    ->  Seq Scan on _document21 d
          Filter: (_number < 3)
-   ->  Index Scan using _accumrg20__recorderrref_idx on _accumrg20 r
-         Index Cond: (_recorderrref = d._idrref)
+   ->  Bitmap Heap Scan on _accumrg20 r
+         Recheck Cond: (d._idrref = _recorderrref)
          Filter: (_recordertref = '\x00000015'::bytea)
-(6 rows)
+         ->  Bitmap Index Scan on _accumrg20__recorderrref_idx
+               Index Cond: (_recorderrref = d._idrref)
+(8 rows)
 
 RESET pg_1cref.trace;
 RESET enable_hashjoin;
@@ -163,5 +224,5 @@ SELECT rows_of(sql) > 0 FROM q WHERE id = 1;
 RESET pg_1cref.trace;
 RESET pg_1cref.enabled;
 DROP TABLE q;
-DROP FUNCTION rows_of(text), rows_off(text);
+DROP FUNCTION rows_of(text), est_act(text);
 DROP TABLE _document21, _document22, _accumrg20, _inforg30;
