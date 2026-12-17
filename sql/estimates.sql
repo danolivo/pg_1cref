@@ -99,6 +99,16 @@ INSERT INTO q VALUES
 	  WHERE EXISTS (SELECT 1 FROM _accumrg20 r WHERE r._fld22_type = i._fld31_type
 	    AND r._fld22_rtref = i._fld31_rtref AND r._fld22_rrref = i._fld31_rrref)$$);
 
+INSERT INTO q VALUES
+ (16, 'reference = reference, then the same reference -> target (one EC)',
+	$$SELECT 1 FROM _accumrg20 r JOIN _inforg30 i
+	  ON r._fld22_type = i._fld31_type AND r._fld22_rtref = i._fld31_rtref
+	 AND r._fld22_rrref = i._fld31_rrref
+	  JOIN _document22 d ON d._idrref = i._fld31_rrref$$),
+ (17, 'semi join, target outside',
+	$$SELECT 1 FROM _document22 d
+	  WHERE EXISTS (SELECT 1 FROM _accumrg20 r WHERE r._recorderrref = d._idrref)$$);
+
 -- The groups found while planning each query, and their estimates
 SET pg_1cref.trace = on;
 SELECT id, descr, rows_of(sql) > 0 AS planned FROM q ORDER BY id;

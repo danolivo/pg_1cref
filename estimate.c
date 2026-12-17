@@ -146,6 +146,7 @@ typedef struct PairCache
 	bool		ck;
 	bool		ct;
 	double		s;				/* S of an inner join */
+	double		s_empty;		/* its part from empty groups */
 	char	   *detail;
 } PairCache;
 
@@ -603,18 +604,23 @@ pair_equated(PlannerInfo *root, Index ra, AttrNumber aa, Index rb, AttrNumber ab
 /*
  * Was rti.att equated below this join to a member of another relation on
  * the same side?  Then the rows reaching here have passed that equality.
+ * Returns the other member, preferring one that is a reference field.
  */
-static bool
-equated_below(PlannerInfo *root, Index rti, AttrNumber att, Relids side)
+static Var *
+equated_below(PlannerInfo *root, Index rti, AttrNumber att, Relids side,
+			  QState *qs, PlanField **pf)
 {
 	ListCell   *lc;
+	Var		   *found = NULL;
 
+	*pf = NULL;
 	foreach(lc, root->eq_classes)
 	{
 		EquivalenceClass *ec = lfirst(lc);
 		ListCell   *lc2;
-		bool		has = false,
-					other = false;
+		bool		has = false;
+		Var		   *other = NULL;
+		PlanField  *opf = NULL;
 
 		if (ec->ec_has_volatile || ec->ec_broken)
 			continue;
@@ -626,13 +632,29 @@ equated_below(PlannerInfo *root, Index rti, AttrNumber att, Relids side)
 				continue;
 			if (v->varno == rti && v->varattno == att)
 				has = true;
-			else if (v->varno != rti && bms_is_member(v->varno, side))
-				other = true;
+			else if (v->varno != rti && bms_is_member(v->varno, side) && opf == NULL)
+			{
+				RelFields  *rf = p1c_find_rel(qs, v->varno);
+				ListCell   *lc3;
+
+				other = v;
+				if (rf != NULL)
+				{
+					foreach(lc3, rf->fields)
+						if (((PlanField *) lfirst(lc3))->f.refatt == v->varattno)
+							opf = lfirst(lc3);
+				}
+			}
 		}
-		if (has && other)
-			return true;
+		if (has && other != NULL)
+		{
+			found = other;
+			*pf = opf;
+			if (opf != NULL)
+				break;
+		}
 	}
-	return false;
+	return found;
 }
 
 /* ------------------------------------------------------------------------
@@ -644,6 +666,17 @@ typedef struct CodeRel
 	int32		code;
 	Oid			relid;
 } CodeRel;
+
+/* resolved targets: code -> relid, InvalidOid when none */
+typedef struct CodeHit
+{
+	int32		code;
+	Oid			relid;
+} CodeHit;
+
+static CodeHit *code_hits = NULL;
+static int	code_hits_n = 0;
+static int	code_hits_cap = 0;
 
 static CodeRel *code_map = NULL;
 static int	code_map_n = 0;
@@ -658,9 +691,12 @@ cmp_code(const void *a, const void *b)
 }
 
 /*
- * Tables named "_<word><N>" with an "_idrref" column, once per backend: 1C
- * does not change its schema during a run.  Of several tables with one N
- * (restructured "x1" copies) the one with more rows wins.
+ * Permanent tables named "_<word><N>", once per backend: 1C does not change
+ * its schema during a run.  One pass over pg_class, names only; which of the
+ * tables with a given N is the target (it has "_idrref"; of restructured
+ * "x1" copies, the one with rows) is decided on first lookup of that N, so
+ * that the backend does not fill its syscache with thousands of attribute
+ * lookups it never needs.
  */
 static void
 build_code_map(void)
@@ -670,7 +706,6 @@ build_code_map(void)
 	HeapTuple	tup;
 	int			cap = 1024;
 	CodeRel    *map = MemoryContextAlloc(TopMemoryContext, sizeof(CodeRel) * cap);
-	float4	   *tuples = MemoryContextAlloc(TopMemoryContext, sizeof(float4) * cap);
 	int			n = 0;
 
 	rel = table_open(RelationRelationId, AccessShareLock);
@@ -679,41 +714,87 @@ build_code_map(void)
 	{
 		Form_pg_class c = (Form_pg_class) GETSTRUCT(tup);
 		int32		code;
-		int			k;
 
 		if (c->relkind != RELKIND_RELATION || c->relpersistence == RELPERSISTENCE_TEMP ||
-			!table_code(NameStr(c->relname), &code) ||
-			!SearchSysCacheExistsAttName(c->oid, "_idrref"))
+			!table_code(NameStr(c->relname), &code))
 			continue;
-		for (k = 0; k < n; k++)
-			if (map[k].code == code)
-				break;
-		if (k < n)
-		{
-			if (c->reltuples > tuples[k])
-			{
-				map[k].relid = c->oid;
-				tuples[k] = c->reltuples;
-			}
-			continue;
-		}
 		if (n >= cap)
 		{
 			cap *= 2;
 			map = repalloc(map, sizeof(CodeRel) * cap);
-			tuples = repalloc(tuples, sizeof(float4) * cap);
 		}
 		map[n].code = code;
 		map[n].relid = c->oid;
-		tuples[n] = c->reltuples;
 		n++;
 	}
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
-	pfree(tuples);
 	qsort(map, n, sizeof(CodeRel), cmp_code);
 	code_map = map;
 	code_map_n = n;
+}
+
+static double
+rel_tuples(Oid relid)
+{
+	HeapTuple	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	double		result = -1;
+
+	if (HeapTupleIsValid(tup))
+	{
+		result = ((Form_pg_class) GETSTRUCT(tup))->reltuples;
+		ReleaseSysCache(tup);
+	}
+	return result;
+}
+
+/* the target table of kind N, resolved once per backend; InvalidOid if none */
+static Oid
+resolve_code(int32 code)
+{
+	CodeRel		key;
+	CodeRel    *hit;
+	Oid			best = InvalidOid;
+	double		best_tuples = -2;
+
+	for (int i = 0; i < code_hits_n; i++)
+		if (code_hits[i].code == code)
+			return code_hits[i].relid;
+
+	if (code_map == NULL)
+		build_code_map();
+	key.code = code;
+	hit = bsearch(&key, code_map, code_map_n, sizeof(CodeRel), cmp_code);
+	if (hit != NULL)
+	{
+		/* bsearch lands anywhere in the run of equal codes */
+		while (hit > code_map && (hit - 1)->code == code)
+			hit--;
+		for (; hit < code_map + code_map_n && hit->code == code; hit++)
+		{
+			double		t;
+
+			if (!SearchSysCacheExistsAttName(hit->relid, "_idrref"))
+				continue;
+			t = rel_tuples(hit->relid);
+			if (t > best_tuples)
+			{
+				best = hit->relid;
+				best_tuples = t;
+			}
+		}
+	}
+
+	if (code_hits_n >= code_hits_cap)
+	{
+		code_hits_cap = Max(64, code_hits_cap * 2);
+		code_hits = code_hits ? repalloc(code_hits, sizeof(CodeHit) * code_hits_cap)
+			: MemoryContextAlloc(TopMemoryContext, sizeof(CodeHit) * code_hits_cap);
+	}
+	code_hits[code_hits_n].code = code;
+	code_hits[code_hits_n].relid = best;
+	code_hits_n++;
+	return best;
 }
 
 /* |T(N)|, or 0 when unknown */
@@ -721,10 +802,7 @@ static double
 target_rows(QState *qs, int64 kind)
 {
 	ListCell   *lc;
-	CodeRel		key;
-	CodeRel    *hit;
-	HeapTuple	tup;
-	double		result = 0;
+	Oid			relid;
 
 	if (kind <= 0 || kind > PG_INT32_MAX)
 		return 0;
@@ -735,19 +813,8 @@ target_rows(QState *qs, int64 kind)
 		if (rf->idatt != 0 && rf->has_code && rf->code == kind)
 			return find_base_rel(qs->root, rf->rti)->tuples;
 	}
-	if (code_map == NULL)
-		build_code_map();
-	key.code = (int32) kind;
-	hit = bsearch(&key, code_map, code_map_n, sizeof(CodeRel), cmp_code);
-	if (hit == NULL)
-		return 0;
-	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(hit->relid));
-	if (HeapTupleIsValid(tup))
-	{
-		result = Max(0.0, ((Form_pg_class) GETSTRUCT(tup))->reltuples);
-		ReleaseSysCache(tup);
-	}
-	return result;
+	relid = resolve_code((int32) kind);
+	return OidIsValid(relid) ? Max(0.0, rel_tuples(relid)) : 0;
 }
 
 /* ------------------------------------------------------------------------
@@ -826,7 +893,7 @@ empty_match(const GroupStat *a, const GroupStat *b, bool ck, bool ct)
 /* expected matches per pair of rows; *detail gets the parts */
 static double
 s_inner(QState *qs, SideDist *da, Cond *ca, SideDist *db, Cond *cb,
-		bool ck, bool ct, char **detail)
+		bool ck, bool ct, double *s_empty, char **detail)
 {
 	double		se = 0,
 				m = 0,
@@ -926,6 +993,7 @@ s_inner(QState *qs, SideDist *da, Cond *ca, SideDist *db, Cond *cb,
 	}
 	*detail = psprintf("empty %.4g + mcv %.4g + rest %.4g%s%s",
 					   se, m, u, ck ? ", kinds" : "", ct ? ", types" : "");
+	*s_empty = se;
 	return se + m + u;
 }
 
@@ -988,29 +1056,56 @@ s_semi(QState *qs, SideDist *dout, Cond *cout, SideDist *din, Cond *cin,
 	return se + sf;
 }
 
+/*
+ * S of an inner join between two reference fields, computed once per query:
+ * the sides are conditioned on baserestrictinfo only, which does not change
+ * during join planning.  Sides are ordered by range table index.
+ */
 static PairCache *
-pair_cache(QState *qs, ClauseGroup *g, bool ck, bool ct)
+inner_pair(QState *qs, Index ra, PlanField *fa, Index rb, PlanField *fb,
+		   bool ck, bool ct)
 {
 	ListCell   *lc;
 	PairCache  *pc;
 	MemoryContext old;
+	SideDist   *da,
+			   *db;
 
+	if (ra > rb)
+	{
+		Index		ti = ra;
+		PlanField  *tf = fa;
+
+		ra = rb;
+		fa = fb;
+		rb = ti;
+		fb = tf;
+	}
 	foreach(lc, qs->pairs)
 	{
 		pc = lfirst(lc);
-		if (pc->rti_a == g->rti_a && pc->fa == g->fa && pc->rti_b == g->rti_b &&
-			pc->fb == g->fb && pc->ck == ck && pc->ct == ct)
+		if (pc->rti_a == ra && pc->fa == fa && pc->rti_b == rb &&
+			pc->fb == fb && pc->ck == ck && pc->ct == ct)
 			return pc;
 	}
+	da = get_side(qs, ra, fa);
+	db = get_side(qs, rb, fb);
 	old = MemoryContextSwitchTo(p1c_qctx);
 	pc = palloc0(sizeof(PairCache));
-	pc->rti_a = g->rti_a;
-	pc->fa = g->fa;
-	pc->rti_b = g->rti_b;
-	pc->fb = g->fb;
+	pc->rti_a = ra;
+	pc->fa = fa;
+	pc->rti_b = rb;
+	pc->fb = fb;
 	pc->ck = ck;
 	pc->ct = ct;
-	pc->s = -1;
+	if (da->ok && db->ok)
+		pc->s = s_inner(qs, da, base_cond(qs, da), db, base_cond(qs, db),
+						ck, ct, &pc->s_empty, &pc->detail);
+	else
+	{
+		pc->s = -1;
+		pc->detail = (char *) (!da->ok ? da->why : db->why);
+	}
 	qs->pairs = lappend(qs->pairs, pc);
 	MemoryContextSwitchTo(old);
 	return pc;
@@ -1108,15 +1203,8 @@ est_ref_ref(QState *qs, ClauseGroup *g, int varRelid, JoinType jointype,
 	else if (varRelid > 0 || jointype == JOIN_INNER || jointype == JOIN_LEFT ||
 			 jointype == JOIN_FULL)
 	{
-		PairCache  *pc = pair_cache(qs, g, ck, ct);
+		PairCache  *pc = inner_pair(qs, g->rti_a, g->fa, g->rti_b, g->fb, ck, ct);
 
-		if (pc->s < 0)
-		{
-			MemoryContext old = MemoryContextSwitchTo(p1c_qctx);
-
-			pc->s = s_inner(qs, da, ca, db, cb, ck, ct, &pc->detail);
-			MemoryContextSwitchTo(old);
-		}
 		s = pc->s;
 		g->detail = pc->detail;
 	}
@@ -1147,6 +1235,7 @@ est_ref_target(QState *qs, ClauseGroup *g, int varRelid, JoinType jointype,
 	double		pnz = 0,
 				prob = 1.0,
 				sel;
+	char	   *below = "";
 
 	if (g->fa->f.kindatt != 0 && !t->has_code)
 	{
@@ -1168,17 +1257,44 @@ est_ref_target(QState *qs, ClauseGroup *g, int varRelid, JoinType jointype,
 	}
 
 	/*
-	 * Reached through an equivalence class below this join: the rows of A
-	 * arriving here have passed an equality on the reference already, as
-	 * the core assumes for EC-matched FK keys.
+	 * The reference was equated below this join to another member of its
+	 * equivalence class.  The rows of A arriving here are the matches of
+	 * that equality, not A's base rows.  The core assumes every one of them
+	 * has a partner (P_nz = 1 for EC-matched FK keys); for 1C, where most
+	 * matches of A.ref = B.ref are empty = empty, that is the worst case.
+	 * When the other member is a reference field, take the filled share of
+	 * that pair's matches instead, times the share of kind N among A's
+	 * filled values.  Otherwise keep the core's assumption.
 	 */
 	if (varRelid <= 0 && sjinfo != NULL)
 	{
 		Relids		side = bms_is_member(g->rti_a, sjinfo->syn_lefthand) ?
 			sjinfo->syn_lefthand : sjinfo->syn_righthand;
+		PlanField  *mpf;
+		Var		   *mv = equated_below(root, g->rti_a, g->fa->f.refatt, side, qs, &mpf);
 
-		if (equated_below(root, g->rti_a, g->fa->f.refatt, side))
-			pnz = 1.0;
+		if (mv != NULL)
+		{
+			double		share = 1.0;
+
+			if (mpf != NULL)
+			{
+				bool		ck = pair_equated(root, g->rti_a, g->fa->f.kindatt,
+											  mv->varno, mpf->f.kindatt);
+				bool		ct = ck && pair_equated(root, g->rti_a, g->fa->f.typeatt,
+													mv->varno, mpf->f.typeatt);
+				PairCache  *pc = inner_pair(qs, g->rti_a, g->fa, mv->varno, mpf, ck, ct);
+
+				if (pc->s > 0)
+				{
+					double		fn = c->filled > 0 ? pnz / c->filled : 0;
+
+					share = (pc->s - pc->s_empty) / pc->s * fn;
+				}
+			}
+			below = psprintf(", equated below: P_nz %.4g -> %.4g", pnz, share);
+			pnz = share;
+		}
 	}
 
 	if (varRelid == (int) g->rti_a)
@@ -1195,15 +1311,41 @@ est_ref_target(QState *qs, ClauseGroup *g, int varRelid, JoinType jointype,
 			 bms_is_member(g->rti_a, sjinfo->syn_lefthand) &&
 			 bms_membership(sjinfo->syn_righthand) == BMS_SINGLETON &&
 			 bms_is_member(g->rti_b, sjinfo->syn_righthand))
-		sel = pnz * trel->rows / tt;
+		sel = pnz * trel->rows / tt;	/* A outside, exactly T inside */
+	else if ((jointype == JOIN_SEMI || jointype == JOIN_ANTI) && sjinfo != NULL &&
+			 bms_is_member(g->rti_b, sjinfo->syn_lefthand) &&
+			 bms_is_member(g->rti_a, sjinfo->syn_righthand))
+	{
+		/*
+		 * T outside: the share of T's ids referenced from A, as
+		 * eqjoinsel_semi with T's ids unique: min(1, nd_A(N) / |T|), nd_A(N)
+		 * clamped to the rows of A holding kind N.  The same pair of
+		 * estimates (semi and inner) then reaches
+		 * compute_semi_anti_join_factors() from one model.
+		 */
+		KindShare  *ks;
+		int			nks = kind_shares(d, c, &ks);
+		double		nda = 0;
+		double		rows_a = find_base_rel(root, g->rti_a)->rows;
+
+		for (int i = 0; i < nks; i++)
+		{
+			if (g->fa->f.kindatt == 0 || ks[i].kind == t->code)
+				nda += kind_nd(qs, d, &ks[i], d->nd_filled);
+		}
+		nda = Min(nda, Max(1.0, rows_a * pnz));
+		sel = Min(1.0, nda / tt);
+		g->detail = psprintf("semi, T outside: nd_A %.0f, |T| %.0f", nda, tt);
+		return sel;
+	}
 	else
 	{
 		g->detail = "join type";
 		return -1;
 	}
-	g->detail = psprintf("%sP_nz %.4g, |T| %.0f",
+	g->detail = psprintf("%sP_nz %.4g, |T| %.0f%s",
 						 prob != 1.0 ? psprintf("P(restr) %.4g * ", prob) : "",
-						 pnz, tt);
+						 pnz, tt, below);
 	return prob * sel;
 }
 

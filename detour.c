@@ -17,6 +17,12 @@
  * clauselist_selectivity_ext() directly, so a detour on the wrapper
  * clauselist_selectivity() would catch nothing.
  *
+ * The trampoline jumps back into the middle of the original function, to
+ * an instruction without endbr64.  That is fine only because Linux does not
+ * enforce indirect branch tracking (IBT) for user space; with user IBT on,
+ * this jump would fault.  The trampoline itself starts with the copied
+ * endbr64, so calling it through a pointer is fine either way.
+ *
  * Loaded through shared_preload_libraries, the module patches the
  * postmaster once and every backend inherits the patched code via fork().
  * There is no unpatch: pg_1cref.enabled = off makes the detour pass every

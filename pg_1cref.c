@@ -18,6 +18,8 @@
  */
 #include "postgres.h"
 
+#include <ctype.h>
+
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/table.h"
@@ -35,6 +37,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 #include "pg_1cref.h"
 
@@ -82,19 +85,28 @@ p1c_get_qstate(PlannerInfo *root, bool create)
 	return qs;
 }
 
+/* called for every Var of every clause list: O(1) */
 RelFields *
 p1c_find_rel(QState *qs, Index rti)
 {
-	ListCell   *lc;
+	return rti < (Index) qs->nbyrti ? qs->byrti[rti] : NULL;
+}
 
-	foreach(lc, qs->rels)
-	{
-		RelFields  *rf = lfirst(lc);
+Oid			p1c_bytea_eq_opr = InvalidOid;
+Oid			p1c_bytea_ne_opr = InvalidOid;
 
-		if (rf->rti == rti)
-			return rf;
-	}
-	return NULL;
+/*
+ * The OIDs of =(bytea,bytea) and <>(bytea,bytea), looked up once per
+ * backend, so that the detour can dismiss a clause by comparing opno
+ * instead of a syscache lookup of the operator's function.
+ */
+void
+p1c_bytea_operators(void)
+{
+	if (OidIsValid(p1c_bytea_eq_opr))
+		return;
+	p1c_bytea_eq_opr = lookup_type_cache(BYTEAOID, TYPECACHE_EQ_OPR)->eq_opr;
+	p1c_bytea_ne_opr = get_negator(p1c_bytea_eq_opr);
 }
 
 /* forget states created at this planner nesting depth or deeper */
@@ -200,6 +212,34 @@ unique_on(RelOptInfo *rel, Oid relid, AttrNumber att)
 	return false;
 }
 
+/*
+ * Is the statistics object named like ours, "<...>_1cgrp" or "<...>_1cgrpN"?
+ * The expression alone does not prove it: any bytea expression over the
+ * same columns would match, and a hand-made one means something else.
+ */
+static bool
+named_like_ours(Oid statoid)
+{
+	HeapTuple	tup = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(statoid));
+	const char *name;
+	const char *p;
+	bool		result = false;
+
+	if (!HeapTupleIsValid(tup))
+		return false;
+	name = NameStr(((Form_pg_statistic_ext) GETSTRUCT(tup))->stxname);
+	p = strstr(name, "_1cgrp");
+	if (p != NULL)
+	{
+		p += strlen("_1cgrp");
+		while (isdigit((unsigned char) *p))
+			p++;
+		result = (*p == '\0');
+	}
+	ReleaseSysCache(tup);
+	return result;
+}
+
 /* the group statistics object of a field with built data, from rel->statlist */
 static Oid
 group_object(RelOptInfo *rel, const RefField *f)
@@ -215,7 +255,7 @@ group_object(RelOptInfo *rel, const RefField *f)
 		if (st->kind != STATS_EXT_EXPRESSIONS || st->inherit ||
 			list_length(st->exprs) != 1 || !bms_is_empty(st->keys))
 			continue;
-		if (p1c_is_group_expr(linitial(st->exprs), f))
+		if (p1c_is_group_expr(linitial(st->exprs), f) && named_like_ours(st->statOid))
 			return st->statOid;
 	}
 	return InvalidOid;
@@ -267,6 +307,16 @@ p1c_get_relation_info(PlannerInfo *root, Oid relationObjectId,
 	{
 		QState	   *qs = p1c_get_qstate(root, true);
 
+		if (rf->rti >= (Index) qs->nbyrti)
+		{
+			int			n = Max(root->simple_rel_array_size, (int) rf->rti + 1);
+
+			qs->byrti = qs->byrti ? repalloc0(qs->byrti, sizeof(RelFields *) * qs->nbyrti,
+											  sizeof(RelFields *) * n)
+				: palloc0(sizeof(RelFields *) * n);
+			qs->nbyrti = n;
+		}
+		qs->byrti[rf->rti] = rf;
 		qs->rels = lappend(qs->rels, rf);
 	}
 	MemoryContextSwitchTo(old);

@@ -150,9 +150,9 @@ p1c_classify_item(QState *qs, Node *member, ClauseItem *it,
 		ColRole		rl,
 					rr;
 
-		fn = get_opcode(op->opno);
-		if (fn != F_BYTEAEQ && fn != F_BYTEANE)
+		if (op->opno != p1c_bytea_eq_opr && op->opno != p1c_bytea_ne_opr)
 			return false;
+		fn = op->opno == p1c_bytea_eq_opr ? F_BYTEAEQ : F_BYTEANE;
 
 		if (l && r)
 		{
@@ -235,7 +235,7 @@ p1c_classify_item(QState *qs, Node *member, ClauseItem *it,
 		bool	   *nulls;
 		int			n;
 
-		if (!sa->useOr || get_opcode(sa->opno) != F_BYTEAEQ || v == NULL ||
+		if (!sa->useOr || sa->opno != p1c_bytea_eq_opr || v == NULL ||
 			c == NULL || !IsA(c, Const) || ((Const *) c)->constisnull)
 			return false;
 		it->role = column_role(qs, v, &pf);
@@ -451,6 +451,7 @@ p1c_clauselist(PlannerInfo *root, List *clauses, int varRelid,
 		return p1c_orig_clauselist(root, clauses, varRelid, jointype, sjinfo,
 								   use_extended_stats);
 
+	p1c_bytea_operators();
 	foreach(lc, clauses)
 		classify(qs, (Node *) lfirst(lc), &groups);
 	if (groups == NIL)

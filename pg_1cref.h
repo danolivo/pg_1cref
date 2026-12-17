@@ -70,6 +70,8 @@ typedef struct QState
 	PlannerInfo *root;
 	int			depth;
 	List	   *rels;			/* of RelFields */
+	RelFields **byrti;			/* the same, indexed by range table index */
+	int			nbyrti;
 	List	   *sides;			/* of SideDist (estimate.c), built on demand */
 	List	   *pairs;			/* of PairCache (estimate.c), built on demand */
 	List	   *seen;			/* trace lines already emitted, of char * */
@@ -141,7 +143,11 @@ extern bool p1c_trace;
 extern double p1c_debug_group_sel;
 extern MemoryContext p1c_qctx;
 
+extern Oid	p1c_bytea_eq_opr;
+extern Oid	p1c_bytea_ne_opr;
+
 extern QState *p1c_get_qstate(PlannerInfo *root, bool create);
+extern void p1c_bytea_operators(void);
 extern RelFields *p1c_find_rel(QState *qs, Index rti);
 
 /* ------------------------------------------------------------------------
