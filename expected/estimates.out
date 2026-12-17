@@ -101,10 +101,20 @@ INSERT INTO q VALUES
  (17, 'semi join, target outside',
 	$$SELECT 1 FROM _document22 d
 	  WHERE EXISTS (SELECT 1 FROM _accumrg20 r WHERE r._recorderrref = d._idrref)$$);
+-- A temporary table of one filled reference: no MCV list, no histogram
+CREATE TEMP TABLE tt1 (_q_000_f_000rref bytea);
+INSERT INTO tt1 VALUES (ref(7));
+ANALYZE tt1;
+INSERT INTO q VALUES
+ (18, 'kind only, next to another column: left to the server',
+	$$SELECT 1 FROM _accumrg20 r WHERE r._recordertref = '\x00000015'
+	  AND r._fld21rref = '\x00000000000000000000000000000007'$$),
+ (19, 'one filled reference of a temporary table = a register reference',
+	$$SELECT 1 FROM tt1 t JOIN _accumrg20 r ON r._fld21rref = t._q_000_f_000rref$$);
 -- The groups found while planning each query, and their estimates
 SET pg_1cref.trace = on;
 SELECT id, descr, rows_of(sql) > 0 AS planned FROM q ORDER BY id;
-NOTICE:  pg_1cref: r._recorderrref: restriction kind -> 0.4 (groups)
+NOTICE:  pg_1cref: r._recorderrref: restriction kind -> fallback (one constant, no reference clause)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 0.01 (P_nz 0.5, |T| 50)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref, restriction kind; param scan of r -> 0.004 (P(restr) 0.4 * P_nz 0.5, |T| 50)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 0.01 (P_nz 0.5, |T| 50)
@@ -152,6 +162,10 @@ NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 6e-05 (P_n
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 6e-05 (P_nz 0.6, |T| 10000)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 1 (semi, T outside: nd_A 10000, |T| 10000)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 6e-05 (P_nz 0.6, |T| 10000)
+NOTICE:  pg_1cref: r._recorderrref: restriction kind -> fallback (one constant, no reference clause)
+NOTICE:  pg_1cref: r._fld21rref: restriction ref -> fallback (single-kind: column statistics)
+NOTICE:  pg_1cref: t._q_000_f_000rref = r._fld21rref: join ref -> 0.02 (empty 0 + mcv 0 + rest 0.02)
+NOTICE:  pg_1cref: t._q_000_f_000rref = r._fld21rref: join ref -> 0.02 (semi: empty 0 + filled 0.02)
  id |                               descr                               | planned 
 ----+-------------------------------------------------------------------+---------
   1 | recorder -> target, kind restricted                               | t
@@ -171,7 +185,9 @@ NOTICE:  pg_1cref: r._recorderrref -> d: join ref -> 6e-05 (P_nz 0.6, |T| 10000)
  15 | semi join reference = reference                                   | t
  16 | reference = reference, then the same reference -> target (one EC) | t
  17 | semi join, target outside                                         | t
-(17 rows)
+ 18 | kind only, next to another column: left to the server             | t
+ 19 | one filled reference of a temporary table = a register reference  | t
+(19 rows)
 
 RESET pg_1cref.trace;
 -- Estimated and actual rows
@@ -195,7 +211,9 @@ SELECT id, descr, e.est, e.act FROM q, est_act(q.sql) e ORDER BY id;
  15 | semi join reference = reference                                   |     2000 |     1100
  16 | reference = reference, then the same reference -> target (one EC) |     2500 |      300
  17 | semi join, target outside                                         |    10000 |    10000
-(17 rows)
+ 18 | kind only, next to another column: left to the server             |      200 |      200
+ 19 | one filled reference of a temporary table = a register reference  |      500 |      500
+(19 rows)
 
 -- The plumbing: a forced group selectivity replaces the group's clauses,
 -- restrictions included, and nothing else
@@ -217,7 +235,7 @@ SET pg_1cref.trace = on;
 EXPLAIN (COSTS OFF)
 SELECT 1 FROM _document21 d JOIN _accumrg20 r ON r._recorderrref = d._idrref
 WHERE r._recordertref = '\x00000015' AND d._number < 3;
-NOTICE:  pg_1cref: r._recorderrref: restriction kind -> 0.4 (groups)
+NOTICE:  pg_1cref: r._recorderrref: restriction kind -> fallback (one constant, no reference clause)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of d -> 0.01 (P_nz 0.5, |T| 50)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref, restriction kind; param scan of r -> 0.004 (P(restr) 0.4 * P_nz 0.5, |T| 50)
 NOTICE:  pg_1cref: r._recorderrref -> d: join ref; param scan of r -> 0.01 (P_nz 0.5, |T| 50)
@@ -297,6 +315,6 @@ SELECT rows_of(sql) FROM q WHERE id = 12;
     7500
 (1 row)
 
-DROP TABLE q;
+DROP TABLE q, tt1;
 DROP FUNCTION rows_of(text), est_act(text);
 DROP TABLE _document21, _document22, _accumrg20, _inforg30;
