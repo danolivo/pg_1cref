@@ -1678,18 +1678,18 @@ est_restriction(QState *qs, ClauseGroup *g)
 	}
 
 	/*
-	 * A clause on one column of the field, the reference itself not
-	 * compared: the group statistics give what the server gets from that
+	 * One "column = constant" on the kind or the type, the reference itself
+	 * not compared: the group statistics give what the server gets from that
 	 * column's MCV list.  Taking it out of the list adds nothing and costs
 	 * the server its way of combining it with the other clauses on the
-	 * relation (extended statistics; Tantor damps the product of
-	 * selectivities).  Kind and type together are estimated here: the group
-	 * statistics hold their joint distribution.
+	 * relation (extended statistics; Tantor damps the product of equality
+	 * selectivities).  Kind and type together are estimated here, from their
+	 * joint distribution; so is a list of kinds, a sum over disjoint groups.
 	 */
-	if (g->nrestr[ROLE_REF] == 0 &&
-		(g->nrestr[ROLE_KIND] == 0 || g->nrestr[ROLE_TYPE] == 0))
+	if (g->nrestr[ROLE_REF] == 0 && list_length(g->items) == 1 &&
+		((ClauseItem *) linitial(g->items))->op == OP_EQ)
 	{
-		g->detail = "one column, no reference clause";
+		g->detail = "one constant, no reference clause";
 		return -1;
 	}
 	d = get_side(qs, g->rti_a, g->fa);

@@ -116,7 +116,8 @@ ANALYZE tt1;
 
 INSERT INTO q VALUES
  (18, 'kind only, next to another column: left to the server',
-	$$SELECT 1 FROM _accumrg20 r WHERE r._recordertref = '\x00000016' AND r._lineno > 10000$$),
+	$$SELECT 1 FROM _accumrg20 r WHERE r._recordertref = '\x00000015'
+	  AND r._fld21rref = '\x00000000000000000000000000000007'$$),
  (19, 'one filled reference of a temporary table = a register reference',
 	$$SELECT 1 FROM tt1 t JOIN _accumrg20 r ON r._fld21rref = t._q_000_f_000rref$$);
 
