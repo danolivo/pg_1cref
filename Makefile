@@ -6,8 +6,7 @@ OBJS = \
 	pg_1cref.o \
 	recognition.o \
 	detour.o \
-	estimate.o \
-	groupstats.o
+	estimate.o
 PGFILEDESC = "pg_1cref - FK-like selectivity for 1C reference clauses"
 
 EXTENSION = pg_1cref

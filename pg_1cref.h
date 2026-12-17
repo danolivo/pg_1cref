@@ -70,11 +70,4 @@ extern Selectivity p1c_clauselist(PlannerInfo *root, List *clauses,
 								  SpecialJoinInfo *sjinfo,
 								  bool use_extended_stats);
 
-/* ------------------------------------------------------------------------
- * Group statistics objects (groupstats.c)
- * ------------------------------------------------------------------------
- */
-extern void p1c_groupstats_init(void);
-extern bool p1c_is_group_expr(Node *expr, const RefField *f);
-
 #endif							/* PG_1CREF_H */

@@ -6,7 +6,6 @@
  * Module entry point, settings and SQL-callable functions.  The pieces:
  *
  *	 recognition.c	reference fields of a table, by the 1C naming scheme
- *	 groupstats.c	group statistics objects on those fields
  *	 detour.c		the runtime detour of clauselist_selectivity_ext()
  *	 estimate.c		the function the detour jumps to (passes through, so far)
  *
@@ -102,8 +101,6 @@ _PG_init(void)
 							 PGC_USERSET,
 							 0,
 							 NULL, NULL, NULL);
-
-	p1c_groupstats_init();
 
 	MarkGUCPrefixReserved(MODULE_NAME);
 

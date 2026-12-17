@@ -4,7 +4,7 @@ FK-like selectivity for clauses on 1C:Enterprise references in PostgreSQL.
 
 1C stores references as `bytea` columns that are not declared as foreign keys, so the planner treats them like any other column. It does not know that a filled reference matches exactly one row of its target table, or that an empty reference (16 zero bytes) matches nothing there and every other empty value of the same group. pg_1cref recognises reference fields by the 1C naming scheme and estimates the clauses on them the way the core estimates a declared foreign key, with a separate model for empty and undefined values.
 
-> **Status: skeleton, for test stands only.** The plumbing is in place: recognition of reference fields, group statistics objects, the detour of `clauselist_selectivity_ext()`. The function the detour jumps to (`estimate.c`) passes every clause list to the server's own function unchanged, so plans are those of the server alone; what a loaded module costs is the detour call and the group statistics objects. The module rewrites machine code of the running server (see below). Do not load it into a production system.
+> **Status: skeleton, for test stands only.** The plumbing is in place: recognition of reference fields and the detour of `clauselist_selectivity_ext()`. The function the detour jumps to (`estimate.c`) passes every clause list to the server's own function unchanged, so plans are those of the server alone; what a loaded module costs is the detour call. The module rewrites machine code of the running server (see below). Do not load it into a production system.
 
 ## How it plugs in
 
@@ -18,16 +18,14 @@ Callers that estimate single clauses without a list (`approx_tuple_count()` for 
 
 ## Reference fields
 
-| Form | Columns | Group statistics |
-| --- | --- | --- |
-| single-kind | `<f>rref` | none: column statistics suffice |
-| multi-kind | `<f>tref`, `<f>rref` | `tref \|\| empty?` |
-| composite, single-kind | `<f>_type`, `<f>_rrref`, primitive columns | `_type \|\| empty?` |
-| composite, multi-kind | `<f>_type`, `<f>_rtref`, `<f>_rrref`, primitive columns | `_type \|\| _rtref \|\| empty?` |
+| Form | Columns |
+| --- | --- |
+| single-kind | `<f>rref` |
+| multi-kind | `<f>tref`, `<f>rref` (or `<f>_rtref`, `<f>_rrref`) |
+| composite, single-kind | `<f>_type`, `<f>_rrref`, primitive columns |
+| composite, multi-kind | `<f>_type`, `<f>_rtref`, `<f>_rrref`, primitive columns |
 
-A target is a table with a unique `_idrref`. Its kind is `N` of its name `_<word><N>`.
-
-For every field except the single-kind form, the module creates a single-expression statistics object whose expression is the field's group key (type, kind, and one byte for "empty / filled"). Its MCV list is the complete distribution of groups. No query contains the expression, so the core never applies the object; only pg_1cref reads it. Objects are created automatically for new permanent and temporary tables and new columns, as pg_refstats does for pair statistics, and are built by the next `ANALYZE`.
+All of them are `bytea`. A target is a table with a unique `_idrref`; its kind is `N` of its name `_<word><N>`. The module creates no statistics objects.
 
 ## Build
 
@@ -45,7 +43,6 @@ shared_preload_libraries = 'pg_1cref'
 ```sql
 CREATE EXTENSION pg_1cref;
 SELECT pg_1cref_status();       -- 'active'
-SELECT pg_1cref_build_all();    -- objects for existing tables, then ANALYZE
 ```
 
 The control file sets `module_pathname = 'pg_1cref'` without `$libdir`, so the module can also be installed outside the server's directories and found through `dynamic_library_path` and `extension_control_path`.
@@ -55,9 +52,6 @@ The control file sets `module_pathname = 'pg_1cref'` without `$libdir`, so the m
 | GUC | Default | Meaning |
 | --- | --- | --- |
 | `pg_1cref.enabled` | `on` | estimate reference clauses; off passes every list through unchanged (so far it is passed through either way) |
-| `pg_1cref.create_statistics` | `on` | create group statistics on new tables and columns |
-| `pg_1cref.permanent_tables` | `on` | … on permanent tables |
-| `pg_1cref.temp_tables` | `on` | … on temporary tables; no effect while Tantor's `enable_temp_memory_catalog` is on |
 
 ## Functions
 
@@ -65,10 +59,6 @@ The control file sets `module_pathname = 'pg_1cref'` without `$libdir`, so the m
 | --- | --- |
 | `pg_1cref_status()` | state of the detour in this backend |
 | `pg_1cref_fields(regclass)` | reference fields recognised in a table |
-| `pg_1cref_build(regclass)` | number of group statistics objects created on a table |
-| `pg_1cref_build_all()` | the same over all tables the caller owns |
-| `pg_1cref_remove()` | number of objects dropped |
-| view `pg_1cref_objects` | objects created on permanent tables |
 
 ## Tests
 
