@@ -135,6 +135,10 @@ typedef struct SideDist
 	/* conditioned on baserestrictinfo, built on demand */
 	bool		base_done;
 	Cond		base;
+	/* n_distinct of filled values split between kinds, built on demand */
+	int			nalloc;
+	int64	   *alloc_kind;
+	double	   *alloc_nd;		/* sums to nd_filled */
 } SideDist;
 
 typedef struct PairCache
@@ -862,13 +866,106 @@ kind_shares(const SideDist *d, const Cond *c, KindShare **out)
 	return n;
 }
 
-/* n_distinct of the filled values of one kind: the kind's share, clamped */
-static double
-kind_nd(QState *qs, const SideDist *d, const KindShare *k, double nd)
+/*
+ * Split n_distinct of the side's filled values between kinds.  In
+ * proportion to the kinds' shares of filled rows, but no kind gets more
+ * distinct values than its table has rows: the excess goes to the other
+ * kinds, in proportion again (water-filling).  A plain proportional split
+ * gives a kind of 50 documents a quarter of the distinct values when it
+ * holds a quarter of the rows, and takes them from the kind that has them.
+ */
+static void
+split_nd(QState *qs, SideDist *d)
 {
-	double		r = d->filled > 0 ? nd * k->unc / d->filled : nd;
-	double		t = target_rows(qs, k->kind);
+	int			n = 0;
+	double	   *cap;
+	double	   *unc;
+	bool	   *fixed;
+	double		remaining = d->nd_filled;
+	bool		changed = true;
+	MemoryContext old = MemoryContextSwitchTo(p1c_qctx);
 
+	d->alloc_kind = palloc(sizeof(int64) * Max(d->ngroups, 1));
+	d->alloc_nd = palloc0(sizeof(double) * Max(d->ngroups, 1));
+	cap = palloc(sizeof(double) * Max(d->ngroups, 1));
+	unc = palloc0(sizeof(double) * Max(d->ngroups, 1));
+	fixed = palloc0(sizeof(bool) * Max(d->ngroups, 1));
+	MemoryContextSwitchTo(old);
+
+	for (int i = 0; i < d->ngroups; i++)
+	{
+		int			k;
+
+		if (!d->groups[i].filled)
+			continue;
+		for (k = 0; k < n; k++)
+			if (d->alloc_kind[k] == d->groups[i].kind)
+				break;
+		if (k == n)
+		{
+			d->alloc_kind[n] = d->groups[i].kind;
+			cap[n] = target_rows(qs, d->groups[i].kind);
+			n++;
+		}
+		unc[k] += d->groups[i].freq;
+	}
+
+	while (changed)
+	{
+		double		total = 0;
+
+		changed = false;
+		for (int k = 0; k < n; k++)
+			if (!fixed[k])
+				total += unc[k];
+		if (total <= 0)
+			break;
+		for (int k = 0; k < n; k++)
+		{
+			if (fixed[k])
+				continue;
+			if (cap[k] >= 1 && remaining * unc[k] / total > cap[k])
+			{
+				d->alloc_nd[k] = cap[k];
+				remaining -= cap[k];
+				fixed[k] = true;
+				changed = true;
+			}
+		}
+		if (!changed)
+		{
+			for (int k = 0; k < n; k++)
+				if (!fixed[k])
+					d->alloc_nd[k] = Max(0.0, remaining) * unc[k] / total;
+		}
+	}
+	d->nalloc = n;
+	pfree(cap);
+	pfree(unc);
+	pfree(fixed);
+}
+
+/*
+ * n_distinct of the filled values of one kind, out of nd distinct filled
+ * values of the side (nd may be less than nd_filled: MCV matches removed).
+ */
+static double
+kind_nd(QState *qs, SideDist *d, const KindShare *k, double nd)
+{
+	double		r = nd;
+	double		t;
+
+	if (d->alloc_kind == NULL)
+		split_nd(qs, d);
+	for (int i = 0; i < d->nalloc; i++)
+	{
+		if (d->alloc_kind[i] == k->kind)
+		{
+			r = d->nd_filled > 0 ? nd * d->alloc_nd[i] / d->nd_filled : nd;
+			break;
+		}
+	}
+	t = target_rows(qs, k->kind);
 	if (t >= 1)
 		r = Min(r, t);
 	return Max(1.0, r);
