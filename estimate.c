@@ -42,6 +42,8 @@
 #include "parser/parsetree.h"
 #include "statistics/statistics.h"
 #include "utils/fmgroids.h"
+#include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/selfuncs.h"
@@ -208,139 +210,323 @@ parse_key(const bytea *b, const RefField *f, GroupStat *g)
 	}
 }
 
+/* ------------------------------------------------------------------------
+ * Statistics of a field, cached per backend
+ *
+ * Reading them is not free: with default_statistics_target = 2500 the MCV
+ * list of a reference column has up to 2500 values, and deconstructing,
+ * copying and sorting it for every side of every query measured at about
+ * 0.3 ms per side.  1C plans its hottest statements hundreds of thousands
+ * of times per run, so the work is done once per backend and kept until
+ * the statistics change.
+ *
+ * Invalidation is targeted: the hash values of the pg_statistic row of the
+ * reference column and of the pg_statistic_ext_data row of the group object
+ * are remembered, and the syscache callbacks for those caches mark matching
+ * entries stale; a relcache invalidation of the table (DDL, CREATE or DROP
+ * STATISTICS) does the same for its entries.  A stale entry's memory is not
+ * freed in the callback: a query being planned may still point into it.  It
+ * goes to a graveyard that is emptied when the next top-level planning
+ * starts.
+ * ------------------------------------------------------------------------
+ */
+typedef struct StatKey
+{
+	Oid			relid;
+	AttrNumber	refatt;
+	Oid			grpstat;
+} StatKey;
+
+typedef struct StatEntry
+{
+	StatKey		key;
+	bool		valid;
+	MemoryContext cxt;
+	uint32		hash_col;		/* STATRELATTINH hash of the column's stats */
+	uint32		hash_grp;		/* STATEXTDATASTXOID hash of the object's data */
+	/* the reference column */
+	bool		have_col;
+	double		colnull;
+	double		stadistinct;
+	double		mcvsum;
+	double		pz;				/* share of the empty value, < 0 if not in MCV */
+	int			nall;			/* MCV values, the empty one included */
+	int			nmcv;			/* filled MCV values, sorted */
+	bytea	  **mcv_vals;
+	double	   *mcv_freqs;
+	/* the group object */
+	bool		have_grp;
+	double		grpnull;
+	int			ngroups;
+	GroupStat  *groups;
+} StatEntry;
+
+static HTAB *stat_cache = NULL;
+static MemoryContext stat_cache_cxt = NULL;
+static List *stat_graveyard = NIL;	/* contexts of stale entries */
+
+static void
+stat_relcache_cb(Datum arg, Oid relid)
+{
+	HASH_SEQ_STATUS st;
+	StatEntry  *e;
+
+	hash_seq_init(&st, stat_cache);
+	while ((e = hash_seq_search(&st)) != NULL)
+		if (relid == InvalidOid || e->key.relid == relid)
+			e->valid = false;
+}
+
+static void
+stat_col_cb(Datum arg, int cacheid, uint32 hashvalue)
+{
+	HASH_SEQ_STATUS st;
+	StatEntry  *e;
+
+	hash_seq_init(&st, stat_cache);
+	while ((e = hash_seq_search(&st)) != NULL)
+		if (hashvalue == 0 || e->hash_col == hashvalue)
+			e->valid = false;
+}
+
+static void
+stat_grp_cb(Datum arg, int cacheid, uint32 hashvalue)
+{
+	HASH_SEQ_STATUS st;
+	StatEntry  *e;
+
+	hash_seq_init(&st, stat_cache);
+	while ((e = hash_seq_search(&st)) != NULL)
+		if (hashvalue == 0 || (OidIsValid(e->key.grpstat) && e->hash_grp == hashvalue))
+			e->valid = false;
+}
+
+/* free the memory of stale entries; called when top-level planning starts */
+void
+p1c_stats_cleanup(void)
+{
+	ListCell   *lc;
+
+	foreach(lc, stat_graveyard)
+		MemoryContextDelete((MemoryContext) lfirst(lc));
+	list_free(stat_graveyard);
+	stat_graveyard = NIL;
+}
+
 /* the group distribution from the field's group statistics object */
-static bool
-load_group_object(SideDist *d)
+static void
+load_group_object(StatEntry *e, const RefField *f)
 {
 	HeapTuple	tup;
 	AttStatsSlot sl;
 	double		sum = 0;
 	int			n = 0;
 
-	tup = statext_expressions_load(d->pf->grpstat, false, 0);
+	tup = statext_expressions_load(e->key.grpstat, false, 0);
 	if (!HeapTupleIsValid(tup))
-		return false;
-	d->nullfrac = ((Form_pg_statistic) GETSTRUCT(tup))->stanullfrac;
+		return;
+	e->grpnull = ((Form_pg_statistic) GETSTRUCT(tup))->stanullfrac;
 	if (get_attstatsslot(&sl, tup, STATISTIC_KIND_MCV, InvalidOid,
 						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
 	{
-		d->groups = palloc(sizeof(GroupStat) * (sl.nvalues + 1));
+		e->groups = MemoryContextAlloc(e->cxt, sizeof(GroupStat) * (sl.nvalues + 1));
 		for (int i = 0; i < sl.nvalues; i++)
 		{
-			parse_key(DatumGetByteaPP(sl.values[i]), &d->pf->f, &d->groups[n]);
-			d->groups[n].freq = sl.numbers[i];
+			parse_key(DatumGetByteaPP(sl.values[i]), f, &e->groups[n]);
+			e->groups[n].freq = sl.numbers[i];
 			sum += sl.numbers[i];
 			n++;
 		}
 		free_attstatsslot(&sl);
 	}
 	else
-		d->groups = palloc(sizeof(GroupStat));
+		e->groups = MemoryContextAlloc(e->cxt, sizeof(GroupStat));
 
 	/*
 	 * Values outside the MCV list: groups seen once in the sample, or more
 	 * groups than the statistics target.  Count them as filled values of
 	 * some other kind: they match nothing known.
 	 */
-	if (1.0 - d->nullfrac - sum > 1e-6)
+	if (1.0 - e->grpnull - sum > 1e-6)
 	{
-		d->groups[n].type = d->pf->f.typeatt ? ODD_KEY_BASE : NO_TYPE;
-		d->groups[n].kind = d->pf->f.kindatt ? KIND_OTHER : NO_KIND;
-		d->groups[n].filled = true;
-		d->groups[n].freq = 1.0 - d->nullfrac - sum;
+		e->groups[n].type = f->typeatt ? ODD_KEY_BASE : NO_TYPE;
+		e->groups[n].kind = f->kindatt ? KIND_OTHER : NO_KIND;
+		e->groups[n].filled = true;
+		e->groups[n].freq = 1.0 - e->grpnull - sum;
 		n++;
 	}
-	d->ngroups = n;
+	e->ngroups = n;
+	e->have_grp = (n > 0);
 	heap_freetuple(tup);
-	return n > 0;
+}
+
+/* the reference column's statistics: null share, n_distinct, MCV */
+static void
+load_column(StatEntry *e)
+{
+	HeapTuple	tup;
+	AttStatsSlot sl;
+	Form_pg_statistic st;
+
+	e->pz = -1;
+	tup = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(e->key.relid),
+						  Int16GetDatum(e->key.refatt), BoolGetDatum(false));
+	if (!HeapTupleIsValid(tup))
+		return;
+	st = (Form_pg_statistic) GETSTRUCT(tup);
+	e->have_col = true;
+	e->colnull = st->stanullfrac;
+	e->stadistinct = st->stadistinct;
+	if (get_attstatsslot(&sl, tup, STATISTIC_KIND_MCV, InvalidOid,
+						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+	{
+		McvPair    *items = palloc(sizeof(McvPair) * Max(sl.nvalues, 1));
+		MemoryContext old = MemoryContextSwitchTo(e->cxt);
+
+		for (int i = 0; i < sl.nvalues; i++)
+		{
+			bytea	   *b = DatumGetByteaPP(sl.values[i]);
+
+			e->mcvsum += sl.numbers[i];
+			e->nall++;
+			if (p1c_is_empty_ref(b))
+				e->pz = sl.numbers[i];
+			else
+			{
+				items[e->nmcv].val = (bytea *) PG_DETOAST_DATUM_COPY(sl.values[i]);
+				items[e->nmcv].freq = sl.numbers[i];
+				e->nmcv++;
+			}
+		}
+		qsort(items, e->nmcv, sizeof(McvPair), cmp_mcv_pair);
+		e->mcv_vals = palloc(sizeof(bytea *) * Max(e->nmcv, 1));
+		e->mcv_freqs = palloc(sizeof(double) * Max(e->nmcv, 1));
+		for (int i = 0; i < e->nmcv; i++)
+		{
+			e->mcv_vals[i] = items[i].val;
+			e->mcv_freqs[i] = items[i].freq;
+		}
+		MemoryContextSwitchTo(old);
+		pfree(items);
+		free_attstatsslot(&sl);
+	}
+	ReleaseSysCache(tup);
+}
+
+static StatEntry *
+stat_entry(Oid relid, const RefField *f, Oid grpstat)
+{
+	StatKey		key;
+	StatEntry  *e;
+	bool		found;
+
+	if (stat_cache == NULL)
+	{
+		HASHCTL		ctl;
+
+		stat_cache_cxt = AllocSetContextCreate(TopMemoryContext, MODULE_NAME " statistics cache",
+											   ALLOCSET_DEFAULT_SIZES);
+		ctl.keysize = sizeof(StatKey);
+		ctl.entrysize = sizeof(StatEntry);
+		ctl.hcxt = stat_cache_cxt;
+		stat_cache = hash_create(MODULE_NAME " statistics", 256, &ctl,
+								 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		CacheRegisterRelcacheCallback(stat_relcache_cb, (Datum) 0);
+		CacheRegisterSyscacheCallback(STATRELATTINH, stat_col_cb, (Datum) 0);
+		CacheRegisterSyscacheCallback(STATEXTDATASTXOID, stat_grp_cb, (Datum) 0);
+	}
+
+	memset(&key, 0, sizeof(key));
+	key.relid = relid;
+	key.refatt = f->refatt;
+	key.grpstat = grpstat;
+	e = hash_search(stat_cache, &key, HASH_ENTER, &found);
+	if (found && e->valid)
+		return e;
+	if (found)
+	{
+		MemoryContext old = MemoryContextSwitchTo(stat_cache_cxt);
+
+		stat_graveyard = lappend(stat_graveyard, e->cxt);
+		MemoryContextSwitchTo(old);
+	}
+	memset(((char *) e) + sizeof(StatKey), 0, sizeof(StatEntry) - sizeof(StatKey));
+	e->cxt = AllocSetContextCreate(stat_cache_cxt, MODULE_NAME " field statistics",
+								   ALLOCSET_SMALL_SIZES);
+	/* valid first: an invalidation arriving while reading marks it stale */
+	e->valid = true;
+	e->hash_col = GetSysCacheHashValue3(STATRELATTINH, ObjectIdGetDatum(relid),
+										Int16GetDatum(f->refatt), BoolGetDatum(false));
+	load_column(e);
+	if (OidIsValid(grpstat))
+	{
+		e->hash_grp = GetSysCacheHashValue2(STATEXTDATASTXOID, ObjectIdGetDatum(grpstat),
+											BoolGetDatum(false));
+		load_group_object(e, f);
+	}
+	return e;
 }
 
 /* build the distribution of (rti, field); false if it cannot be had */
 static bool
 build_side(PlannerInfo *root, SideDist *d)
 {
-	VariableStatData vd;
-	AttStatsSlot sl;
-	bool		isdefault;
+	RelOptInfo *rel = find_base_rel(root, d->rti);
+	Oid			relid = planner_rt_fetch(d->rti, root)->relid;
+	StatEntry  *e = stat_entry(relid, &d->pf->f, d->pf->grpstat);
+	double		tuples = Max(rel->tuples, 1.0);
 	double		nd,
-				colnull,
-				mcvsum = 0,
-				pz = -1;
-	int			nall = 0;
-	Var		   *var = makeVar(d->rti, d->pf->f.refatt, BYTEAOID, -1, InvalidOid, 0);
+				pz;
 
-	examine_variable(root, (Node *) var, 0, &vd);
-	if (!HeapTupleIsValid(vd.statsTuple))
+	if (!e->have_col)
 	{
-		ReleaseVariableStats(vd);
 		d->why = "no statistics on the reference column";
 		return false;
 	}
-	colnull = ((Form_pg_statistic) GETSTRUCT(vd.statsTuple))->stanullfrac;
-	nd = get_variable_numdistinct(&vd, &isdefault);
-	if (get_attstatsslot(&sl, vd.statsTuple, STATISTIC_KIND_MCV, InvalidOid,
-						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
-	{
-		McvPair    *items = palloc(sizeof(McvPair) * Max(sl.nvalues, 1));
-
-		for (int i = 0; i < sl.nvalues; i++)
-		{
-			bytea	   *b = DatumGetByteaPP(sl.values[i]);
-
-			mcvsum += sl.numbers[i];
-			nall++;
-			if (p1c_is_empty_ref(b))
-				pz = sl.numbers[i];
-			else
-			{
-				items[d->nmcv].val = (bytea *) PG_DETOAST_DATUM_COPY(sl.values[i]);
-				items[d->nmcv].freq = sl.numbers[i];
-				d->nmcv++;
-			}
-		}
-		free_attstatsslot(&sl);
-		qsort(items, d->nmcv, sizeof(McvPair), cmp_mcv_pair);
-		d->mcv_vals = palloc(sizeof(bytea *) * Max(d->nmcv, 1));
-		d->mcv_freqs = palloc(sizeof(double) * Max(d->nmcv, 1));
-		for (int i = 0; i < d->nmcv; i++)
-		{
-			d->mcv_vals[i] = items[i].val;
-			d->mcv_freqs[i] = items[i].freq;
-		}
-	}
-	ReleaseVariableStats(vd);
-	if (isdefault)
+	/* n_distinct as get_variable_numdistinct() takes it */
+	if (e->stadistinct > 0)
+		nd = e->stadistinct;
+	else if (e->stadistinct < 0)
+		nd = -e->stadistinct * tuples;
+	else
 	{
 		d->why = "no n_distinct for the reference column";
 		return false;
 	}
+	nd = Max(1.0, Min(nd, tuples));
 
 	/* the empty value outside the MCV list: a non-MCV value's share */
-	if (pz < 0)
-		pz = nd > nall ? Max(0.0, 1.0 - colnull - mcvsum) / (nd - nall) : 0;
+	pz = e->pz >= 0 ? e->pz :
+		(nd > e->nall ? Max(0.0, 1.0 - e->colnull - e->mcvsum) / (nd - e->nall) : 0);
 	d->nd_filled = Max(1.0, nd - (pz > 0 ? 1 : 0));
+	d->nmcv = e->nmcv;
+	d->mcv_vals = e->mcv_vals;
+	d->mcv_freqs = e->mcv_freqs;
 
 	if (OidIsValid(d->pf->grpstat))
 	{
-		if (!load_group_object(d))
+		if (!e->have_grp)
 		{
 			d->why = "group statistics are empty";
 			return false;
 		}
+		d->nullfrac = e->grpnull;
+		d->ngroups = e->ngroups;
+		d->groups = e->groups;
 	}
 	else if (d->pf->f.form == FORM_SINGLE)
 	{
-		d->nullfrac = colnull;
+		d->nullfrac = e->colnull;
 		d->ngroups = 2;
 		d->groups = palloc(sizeof(GroupStat) * 2);
 		d->groups[0].type = NO_TYPE;
 		d->groups[0].kind = NO_KIND;
 		d->groups[0].filled = false;
-		d->groups[0].freq = Min(pz, 1.0 - colnull);
+		d->groups[0].freq = Min(pz, 1.0 - e->colnull);
 		d->groups[1].type = NO_TYPE;
 		d->groups[1].kind = NO_KIND;
 		d->groups[1].filled = true;
-		d->groups[1].freq = Max(0.0, 1.0 - colnull - d->groups[0].freq);
+		d->groups[1].freq = Max(0.0, 1.0 - e->colnull - d->groups[0].freq);
 	}
 	else
 	{

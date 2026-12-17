@@ -139,6 +139,8 @@ p1c_planner(Query *parse, const char *query_string, int cursorOptions,
 	PlannedStmt *result;
 	MemoryContext old;
 
+	if (planner_depth == 0)
+		p1c_stats_cleanup();
 	planner_depth++;
 	PG_TRY();
 	{

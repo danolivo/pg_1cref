@@ -148,6 +148,7 @@ extern Oid	p1c_bytea_ne_opr;
 
 extern QState *p1c_get_qstate(PlannerInfo *root, bool create);
 extern void p1c_bytea_operators(void);
+extern void p1c_stats_cleanup(void);
 extern RelFields *p1c_find_rel(QState *qs, Index rti);
 
 /* ------------------------------------------------------------------------
