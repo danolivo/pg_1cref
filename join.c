@@ -49,8 +49,13 @@
 #include "varatt.h"
 #include "nodes/pathnodes.h"
 #include "optimizer/pathnode.h"
+#include "utils/catcache.h"
+#include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/selfuncs.h"
+#include "utils/syscache.h"
 
 #include "pg_1cref.h"
 
@@ -62,6 +67,7 @@ typedef struct Side
 	VariableStatData vd;
 	Oid			relid;			/* table of the column */
 	AttrNumber	att;
+	bool		inh;			/* statistics with inheritance children */
 	bool		is_ref;			/* a single-kind reference */
 	bool		is_key;			/* the object id of its table */
 
@@ -115,31 +121,188 @@ typedef struct McvPair
 	int			rank;
 } McvPair;
 
-static void
-sort_mcv(Side *s)
+/*
+ * The statistics of a column, parsed once: null fraction, the empty share if
+ * it is an MCV, whether the histogram starts with the empty value, and the
+ * MCV list without it, sorted by value.  Planning a 1C query asks about the
+ * same columns many times (every parameterized path re-estimates its
+ * clauses), and an MCV list of a few thousand values is worth parsing once.
+ *
+ * The cache is per backend.  An entry goes stale when its pg_statistic row
+ * is invalidated (ANALYZE, a dropped table); stale entries and the whole
+ * cache past STAT_CACHE_LIMIT are freed at the start of the next estimate,
+ * never in the middle of one, so a Side may point into an entry.
+ */
+typedef struct StatKey
 {
-	McvPair    *p;
+	Oid			relid;
+	AttrNumber	att;
+	bool		inh;
+} StatKey;
 
-	s->mcvrank = palloc(sizeof(int) * Max(s->nmcv, 1));
-	for (int i = 0; i < s->nmcv; i++)
-		s->mcvrank[i] = i;
-	if (s->nmcv < 2)
+typedef struct ColStats
+{
+	StatKey		key;			/* hash key: zeroed, then filled */
+	uint32		hash;			/* syscache hash of the pg_statistic row */
+	bool		stale;
+	MemoryContext cxt;			/* holds the arrays below */
+	double		nullfrac;
+	double		empty_mcv;		/* -1: the empty value is not an MCV */
+	bool		hist_empty;		/* the histogram starts with it */
+	double		mcvsum;
+	double		mcvmin;			/* the rarest MCV */
+	int			nmcv;
+	bytea	  **mcv;
+	double	   *mcvfreq;
+	int		   *mcvrank;
+} ColStats;
+
+#define STAT_CACHE_LIMIT	(32 * 1024 * 1024)
+
+static MemoryContext stat_cxt = NULL;
+static HTAB *stat_cache = NULL;
+static List *stat_garbage = NIL;	/* contexts of replaced entries */
+static bool stat_reset = false;
+
+static void
+stat_inval(Datum arg, int cacheid, uint32 hashvalue)
+{
+	HASH_SEQ_STATUS st;
+	ColStats   *e;
+
+	if (stat_cache == NULL)
 		return;
-	p = palloc(sizeof(McvPair) * s->nmcv);
-	for (int i = 0; i < s->nmcv; i++)
+	if (hashvalue == 0)
 	{
-		p[i].v = s->mcv[i];
-		p[i].f = s->mcvfreq[i];
-		p[i].rank = i;
+		stat_reset = true;
+		return;
 	}
-	qsort(p, s->nmcv, sizeof(McvPair), bytea_cmp);
-	for (int i = 0; i < s->nmcv; i++)
+	hash_seq_init(&st, stat_cache);
+	while ((e = hash_seq_search(&st)) != NULL)
+		if (e->hash == hashvalue)
+			e->stale = true;
+}
+
+/* free what went stale since the last estimate; called before any lookup */
+static void
+stat_cache_begin(void)
+{
+	ListCell   *lc;
+
+	if (stat_cxt == NULL)
 	{
-		s->mcv[i] = p[i].v;
-		s->mcvfreq[i] = p[i].f;
-		s->mcvrank[i] = p[i].rank;
+		if (CacheMemoryContext == NULL)
+			CreateCacheMemoryContext();
+		stat_cxt = AllocSetContextCreate(CacheMemoryContext, "pg_1cref statistics",
+										 ALLOCSET_DEFAULT_SIZES);
+		CacheRegisterSyscacheCallback(STATRELATTINH, stat_inval, (Datum) 0);
 	}
-	pfree(p);
+	foreach(lc, stat_garbage)
+		MemoryContextDelete((MemoryContext) lfirst(lc));
+	list_free(stat_garbage);
+	stat_garbage = NIL;
+	if (stat_cache != NULL &&
+		(stat_reset || MemoryContextMemAllocated(stat_cxt, true) > STAT_CACHE_LIMIT))
+	{
+		MemoryContextReset(stat_cxt);
+		stat_cache = NULL;
+	}
+	stat_reset = false;
+	if (stat_cache == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(StatKey);
+		ctl.entrysize = sizeof(ColStats);
+		ctl.hcxt = stat_cxt;
+		stat_cache = hash_create("pg_1cref statistics", 256, &ctl,
+								 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+}
+
+static void
+parse_stats(ColStats *e, HeapTuple st)
+{
+	AttStatsSlot sl;
+	McvPair    *p;
+	MemoryContext old = MemoryContextSwitchTo(e->cxt);
+
+	e->nullfrac = ((Form_pg_statistic) GETSTRUCT(st))->stanullfrac;
+	e->empty_mcv = -1;
+	e->mcvmin = 1.0;
+	if (get_attstatsslot(&sl, st, STATISTIC_KIND_MCV, InvalidOid,
+						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+	{
+		e->mcv = palloc(sizeof(bytea *) * Max(sl.nvalues, 1));
+		e->mcvfreq = palloc(sizeof(double) * Max(sl.nvalues, 1));
+		e->mcvrank = palloc(sizeof(int) * Max(sl.nvalues, 1));
+		p = palloc(sizeof(McvPair) * Max(sl.nvalues, 1));
+		for (int i = 0; i < sl.nvalues; i++)
+		{
+			if (is_empty_ref(sl.values[i]))
+			{
+				e->empty_mcv = sl.numbers[i];
+				continue;
+			}
+			p[e->nmcv].v = DatumGetByteaPCopy(sl.values[i]);
+			p[e->nmcv].f = sl.numbers[i];
+			p[e->nmcv].rank = e->nmcv;
+			e->mcvsum += sl.numbers[i];
+			e->mcvmin = Min(e->mcvmin, sl.numbers[i]);
+			e->nmcv++;
+		}
+		free_attstatsslot(&sl);
+		qsort(p, e->nmcv, sizeof(McvPair), bytea_cmp);
+		for (int i = 0; i < e->nmcv; i++)
+		{
+			e->mcv[i] = p[i].v;
+			e->mcvfreq[i] = p[i].f;
+			e->mcvrank[i] = p[i].rank;
+		}
+		pfree(p);
+	}
+	if (e->empty_mcv < 0 &&
+		get_attstatsslot(&sl, st, STATISTIC_KIND_HISTOGRAM, InvalidOid,
+						 ATTSTATSSLOT_VALUES))
+	{
+		e->hist_empty = (sl.nvalues > 0 && is_empty_ref(sl.values[0]));
+		free_attstatsslot(&sl);
+	}
+	MemoryContextSwitchTo(old);
+}
+
+static ColStats *
+col_stats(Side *s, HeapTuple st)
+{
+	StatKey		key;
+	ColStats   *e;
+	bool		found;
+
+	memset(&key, 0, sizeof(key));
+	key.relid = s->relid;
+	key.att = s->att;
+	key.inh = s->inh;
+	e = hash_search(stat_cache, &key, HASH_ENTER, &found);
+	if (found && !e->stale)
+		return e;
+	if (found)
+	{
+		/* a Side of this estimate may still point into it: free it later */
+		MemoryContext old = MemoryContextSwitchTo(CacheMemoryContext);
+
+		stat_garbage = lappend(stat_garbage, e->cxt);
+		MemoryContextSwitchTo(old);
+	}
+
+	memset((char *) e + sizeof(StatKey), 0, sizeof(ColStats) - sizeof(StatKey));
+	e->hash = GetSysCacheHashValue3(STATRELATTINH, ObjectIdGetDatum(s->relid),
+									Int16GetDatum(s->att), BoolGetDatum(s->inh));
+	e->cxt = AllocSetContextCreate(stat_cxt, "pg_1cref column statistics",
+								   ALLOCSET_SMALL_SIZES);
+	e->stale = true;			/* until parsed: an error leaves it stale */
+	parse_stats(e, st);
+	e->stale = false;
+	return e;
 }
 
 /*
@@ -152,10 +315,9 @@ static bool
 load_side(PlannerInfo *root, Side *s)
 {
 	HeapTuple	st = s->vd.statsTuple;
-	AttStatsSlot sl;
 	bool		isdefault;
 	double		nd;
-	double		empty_mcv = -1;
+	ColStats   *cs;
 
 	if (s->vd.rel == NULL || s->vd.rel->tuples <= 0)
 		return false;
@@ -169,51 +331,29 @@ load_side(PlannerInfo *root, Side *s)
 	}
 	if (!HeapTupleIsValid(st) || isdefault)
 		return false;
-	s->nullfrac = ((Form_pg_statistic) GETSTRUCT(st))->stanullfrac;
 
-	if (get_attstatsslot(&sl, st, STATISTIC_KIND_MCV, InvalidOid,
-						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
-	{
-		s->mcv = palloc(sizeof(bytea *) * sl.nvalues);
-		s->mcvfreq = palloc(sizeof(double) * sl.nvalues);
-		for (int i = 0; i < sl.nvalues; i++)
-		{
-			if (is_empty_ref(sl.values[i]))
-			{
-				empty_mcv = sl.numbers[i];
-				continue;
-			}
-			/* keep a private copy: the slot is freed below */
-			s->mcv[s->nmcv] = DatumGetByteaPCopy(sl.values[i]);
-			s->mcvfreq[s->nmcv] = sl.numbers[i];
-			s->mcvsum += sl.numbers[i];
-			s->nmcv++;
-		}
-		free_attstatsslot(&sl);
-	}
-
-	if (empty_mcv >= 0)
-		s->empty = empty_mcv;
-	else if (get_attstatsslot(&sl, st, STATISTIC_KIND_HISTOGRAM, InvalidOid,
-							  ATTSTATSSLOT_VALUES))
+	cs = col_stats(s, st);
+	s->nullfrac = cs->nullfrac;
+	s->nmcv = cs->nmcv;
+	s->mcv = cs->mcv;
+	s->mcvfreq = cs->mcvfreq;
+	s->mcvrank = cs->mcvrank;
+	s->mcvsum = cs->mcvsum;
+	if (cs->empty_mcv >= 0)
+		s->empty = cs->empty_mcv;
+	else if (cs->hist_empty && nd > s->nmcv)
 	{
 		/*
 		 * The empty value is the least one: the histogram starts with it.
 		 * Its share is then a guess, that of an average non-MCV value, and
 		 * not more than that of the rarest MCV.
 		 */
-		if (sl.nvalues > 0 && is_empty_ref(sl.values[0]) && nd > s->nmcv)
-		{
-			s->empty = Max(0.0, 1.0 - s->nullfrac - s->mcvsum) / (nd - s->nmcv);
-			for (int i = 0; i < s->nmcv; i++)
-				s->empty = Min(s->empty, s->mcvfreq[i]);
-		}
-		free_attstatsslot(&sl);
+		s->empty = Max(0.0, 1.0 - s->nullfrac - s->mcvsum) / (nd - s->nmcv);
+		if (s->nmcv > 0)
+			s->empty = Min(s->empty, cs->mcvmin);
 	}
-
 	s->filled = Max(0.0, 1.0 - s->nullfrac - s->empty);
 	s->nd_filled = Max(1.0, nd - (s->empty > 0 ? 1 : 0));
-	sort_mcv(s);
 	return true;
 }
 
@@ -400,10 +540,23 @@ identify(PlannerInfo *root, Side *s)
 		return false;
 	s->relid = rte->relid;
 	s->att = var->varattno;
+	s->inh = rte->inh;
 	c = p1c_ref_cols(s->relid);
 	s->is_ref = p1c_is_ref(c, s->att);
 	s->is_key = (s->att > 0 && s->att == c->key);
 	return true;
+}
+
+/*
+ * Does the model cover this pair?  Decided before any statistics are read:
+ * most clauses with a reference on one side (a composite or multi-kind
+ * reference on the other) are not ours.
+ */
+static bool
+covered(Side *a, Side *b)
+{
+	return (a->is_ref && (b->is_ref || b->is_key)) ||
+		(b->is_ref && a->is_key);
 }
 
 /* the relation of a set of relids, base or join, or NULL */
@@ -436,8 +589,8 @@ p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause, JoinType jointype,
 	init_side(&s1, &vd1);
 	init_side(&s2, &vd2);
 
-	if (identify(root, &s1) && identify(root, &s2) &&
-		(s1.is_ref || s2.is_ref) &&
+	stat_cache_begin();
+	if (identify(root, &s1) && identify(root, &s2) && covered(&s1, &s2) &&
 		load_side(root, &s1) && load_side(root, &s2))
 	{
 		/* for a semi join the outer side comes first, as in eqjoinsel() */
@@ -488,8 +641,8 @@ p1c_param_clause_sel(PlannerInfo *root, OpExpr *clause, int varRelid)
 	init_side(&s1, &vd1);
 	init_side(&s2, &vd2);
 
-	if (identify(root, &s1) && identify(root, &s2) &&
-		(s1.is_ref || s2.is_ref))
+	stat_cache_begin();
+	if (identify(root, &s1) && identify(root, &s2) && covered(&s1, &s2))
 	{
 		Var		   *v1 = (Var *) s1.vd.var;
 		Var		   *v2 = (Var *) s2.vd.var;
