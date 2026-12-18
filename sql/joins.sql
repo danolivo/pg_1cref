@@ -28,7 +28,17 @@ CREATE TEMP TABLE tt2 (_q_000_f_000rref bytea);
 INSERT INTO tt2
 SELECT CASE WHEN i % 10 = 0 THEN ref(0) ELSE ref(101 + i % 200) END
 FROM generate_series(1, 1000) i;
-ANALYZE tt1, tt2;
+-- a register with hot values: ids 1..10 hold 60% of the rows, a tenth empty;
+-- a temporary table holding exactly the hot ids
+CREATE TABLE _accumrg56 (_fld57rref bytea);
+INSERT INTO _accumrg56
+SELECT CASE WHEN i % 10 = 0 THEN ref(0)
+			WHEN i % 10 <= 6 THEN ref(1 + (i / 10) % 10)
+			ELSE ref(11 + i % 2000) END
+FROM generate_series(1, 30000) i;
+CREATE TEMP TABLE tt3 (_q_000_f_000rref bytea);
+INSERT INTO tt3 SELECT ref(1 + i % 10) FROM generate_series(1, 50) i;
+ANALYZE _accumrg56, tt1, tt2, tt3;
 
 SELECT relname, attname, role FROM pg_class c, pg_1cref_refs(c.oid)
 WHERE relname IN ('_accumrg51', '_inforg54', '_reference50', 'tt1') ORDER BY 1, 2;
@@ -76,7 +86,11 @@ INSERT INTO q VALUES
  (11, 'temporary = temporary reference',
 	$$SELECT 1 FROM tt1 JOIN tt2 ON tt1._q_000_f_000rref = tt2._q_000_f_000rref$$),
  (12, 'anti: temporary references without a target',
-	$$SELECT 1 FROM tt1 WHERE NOT EXISTS (SELECT 1 FROM _reference50 t WHERE t._idrref = tt1._q_000_f_000rref)$$);
+	$$SELECT 1 FROM tt1 WHERE NOT EXISTS (SELECT 1 FROM _reference50 t WHERE t._idrref = tt1._q_000_f_000rref)$$),
+ (13, 'semi: reference = temporary reference, hot values',
+	$$SELECT 1 FROM _accumrg56 a WHERE EXISTS (SELECT 1 FROM tt3 WHERE tt3._q_000_f_000rref = a._fld57rref)$$),
+ (14, 'anti: reference = temporary reference, hot values',
+	$$SELECT 1 FROM _accumrg56 a WHERE NOT EXISTS (SELECT 1 FROM tt3 WHERE tt3._q_000_f_000rref = a._fld57rref)$$);
 
 SET pg_1cref.enabled = off;
 CREATE TEMP TABLE est_off AS SELECT id, est(sql) AS est FROM q;
@@ -84,7 +98,8 @@ RESET pg_1cref.enabled;
 SELECT q.id, q.descr, o.est AS server, est(q.sql) AS pg_1cref, act(q.sql) AS actual
 FROM q JOIN est_off o USING (id) ORDER BY id;
 
--- Parameterized scan of the register by the target id: rows per probe
+-- Parameterized scan of the register by the target id: rows per probe, on
+-- average over the probes (ten ids, five of them referred to)
 SET enable_hashjoin = off;
 SET enable_mergejoin = off;
 SET enable_material = off;
@@ -97,7 +112,8 @@ RESET pg_1cref.enabled;
 SELECT est($$SELECT 1 FROM _reference50 t JOIN _accumrg51 a ON a._fld52rref = t._idrref
 			 WHERE t._fld2488 = 0 AND t._idrref < '\x0000000000000000000000000000000b'$$,
 		   '_accumrg51') AS pg_1cref,
-	   (SELECT count(*) FROM _accumrg51 WHERE _fld52rref = ref(2)) AS actual_per_value;
+	   (SELECT count(*) / 10.0 FROM _reference50 t JOIN _accumrg51 a ON a._fld52rref = t._idrref
+		WHERE t._fld2488 = 0 AND t._idrref < '\x0000000000000000000000000000000b') AS actual_per_probe;
 RESET enable_hashjoin;
 RESET enable_mergejoin;
 RESET enable_material;
@@ -105,5 +121,5 @@ RESET enable_seqscan;
 
 DROP TABLE q, est_off;
 DROP FUNCTION est(text, text), act(text);
-DROP TABLE _accumrg51, _inforg54, _reference50;
-DROP TABLE tt1, tt2;
+DROP TABLE _accumrg51, _accumrg56, _inforg54, _reference50;
+DROP TABLE tt1, tt2, tt3;

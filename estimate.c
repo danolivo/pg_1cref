@@ -6,7 +6,8 @@
  * Join clauses on 1C single-kind references (a reference compared with an
  * object id, or with another single-kind reference) are estimated by
  * join.c; everything else is left to the server.  Permanent and temporary
- * tables are treated alike (refcache.c).
+ * tables are treated alike, except that a temporary table has no key
+ * (refcache.c).
  *
  * For a join (varRelid = 0) the estimate is written into the clause's
  * RestrictInfo cache, norm_selec or outer_selec, and the whole list goes to
@@ -186,6 +187,9 @@ p1c_clauselist(PlannerInfo *root, List *clauses, int varRelid,
 				}
 				else
 				{
+					/* redundant: the server counts it as 1.0 */
+					if (rinfo != NULL && rinfo->norm_selec > 1)
+						break;
 					sel = p1c_param_clause_sel(root, op, varRelid);
 					if (sel >= 0)
 					{

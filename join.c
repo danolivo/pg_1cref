@@ -18,13 +18,18 @@
  *						   as the core matches two columns, without the empty
  *						   value
  *
- * Either side may be a temporary table: 1C builds them with the same column
- * names, and they have statistics once 1C runs ANALYZE on them.  Without
- * statistics the clause is left to the server.
+ * A reference may be in a temporary table: 1C builds them with the same
+ * column names, and they have statistics once 1C runs ANALYZE on them.  A
+ * temporary table has no key (refcache.c).  Without statistics on a
+ * reference the clause is left to the server.
+ *
+ * In a parameterized scan the selectivity is the same as for the join: the
+ * rows of the scanned side per row of the outer one.
  *
  * _idrref of a 1C table is the object id.  It is unique in practice, though
  * the unique index often includes the data separator (_fld2488, _idrref), so
- * the planner does not see it as unique; it is taken as the key here.
+ * the planner does not see it as unique; it is taken as the key here, with
+ * its n_distinct as the number of objects when known.
  *
  * The statistics of each side come from examine_variable(), as for any core
  * estimator: null fraction, MCV list, histogram, n_distinct.  The empty
@@ -43,6 +48,7 @@
 #include "catalog/pg_statistic.h"
 #include "varatt.h"
 #include "nodes/pathnodes.h"
+#include "optimizer/pathnode.h"
 #include "utils/lsyscache.h"
 #include "utils/selfuncs.h"
 
@@ -63,13 +69,15 @@ typedef struct Side
 	double		empty;			/* share of empty references */
 	double		filled;			/* share of filled values */
 	double		nd_filled;		/* distinct filled values */
+	double		nd_key;			/* distinct ids of a key side */
 	double		tuples;			/* rows of the table */
 	double		rows;			/* rows after its own restrictions */
 
-	/* MCV list without the empty value */
+	/* MCV list without the empty value, sorted by value */
 	int			nmcv;
 	bytea	  **mcv;
 	double	   *mcvfreq;
+	int		   *mcvrank;		/* position in the list by frequency */
 	double		mcvsum;
 } Side;
 
@@ -104,6 +112,7 @@ typedef struct McvPair
 {
 	bytea	   *v;				/* first: bytea_cmp() reads it */
 	double		f;
+	int			rank;
 } McvPair;
 
 static void
@@ -111,6 +120,9 @@ sort_mcv(Side *s)
 {
 	McvPair    *p;
 
+	s->mcvrank = palloc(sizeof(int) * Max(s->nmcv, 1));
+	for (int i = 0; i < s->nmcv; i++)
+		s->mcvrank[i] = i;
 	if (s->nmcv < 2)
 		return;
 	p = palloc(sizeof(McvPair) * s->nmcv);
@@ -118,19 +130,23 @@ sort_mcv(Side *s)
 	{
 		p[i].v = s->mcv[i];
 		p[i].f = s->mcvfreq[i];
+		p[i].rank = i;
 	}
 	qsort(p, s->nmcv, sizeof(McvPair), bytea_cmp);
 	for (int i = 0; i < s->nmcv; i++)
 	{
 		s->mcv[i] = p[i].v;
 		s->mcvfreq[i] = p[i].f;
+		s->mcvrank[i] = p[i].rank;
 	}
 	pfree(p);
 }
 
 /*
  * Fill the distribution of a side from its statistics.  False if there are
- * none: the clause is then left to the server.
+ * none: the clause is then left to the server.  A key side needs no column
+ * statistics: its distinct count is n_distinct if known, else the row count
+ * (the id is unique in practice).
  */
 static bool
 load_side(PlannerInfo *root, Side *s)
@@ -141,14 +157,19 @@ load_side(PlannerInfo *root, Side *s)
 	double		nd;
 	double		empty_mcv = -1;
 
-	if (!HeapTupleIsValid(st) || s->vd.rel == NULL)
+	if (s->vd.rel == NULL || s->vd.rel->tuples <= 0)
 		return false;
-	s->nullfrac = ((Form_pg_statistic) GETSTRUCT(st))->stanullfrac;
 	s->tuples = s->vd.rel->tuples;
 	s->rows = s->vd.rel->rows;
 	nd = get_variable_numdistinct(&s->vd, &isdefault);
-	if (isdefault || s->tuples <= 0)
+	if (s->is_key)
+	{
+		s->nd_key = isdefault ? s->tuples : Max(1.0, Min(nd, s->tuples));
+		return true;
+	}
+	if (!HeapTupleIsValid(st) || isdefault)
 		return false;
+	s->nullfrac = ((Form_pg_statistic) GETSTRUCT(st))->stanullfrac;
 
 	if (get_attstatsslot(&sl, st, STATISTIC_KIND_MCV, InvalidOid,
 						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
@@ -176,9 +197,17 @@ load_side(PlannerInfo *root, Side *s)
 	else if (get_attstatsslot(&sl, st, STATISTIC_KIND_HISTOGRAM, InvalidOid,
 							  ATTSTATSSLOT_VALUES))
 	{
-		/* the empty value is the least one: the histogram starts with it */
+		/*
+		 * The empty value is the least one: the histogram starts with it.
+		 * Its share is then a guess, that of an average non-MCV value, and
+		 * not more than that of the rarest MCV.
+		 */
 		if (sl.nvalues > 0 && is_empty_ref(sl.values[0]) && nd > s->nmcv)
+		{
 			s->empty = Max(0.0, 1.0 - s->nullfrac - s->mcvsum) / (nd - s->nmcv);
+			for (int i = 0; i < s->nmcv; i++)
+				s->empty = Min(s->empty, s->mcvfreq[i]);
+		}
 		free_attstatsslot(&sl);
 	}
 
@@ -254,6 +283,56 @@ nd_filled_rows(Side *s)
 	return Max(1.0, Min(s->nd_filled, s->filled * s->rows));
 }
 
+/*
+ * Semi join selectivity of the filled values: the share of the outer side
+ * o whose filled value has a partner among the filled values of i, as
+ * eqjoinsel_semi() computes it, the empty value taken out of both.
+ */
+static double
+filled_semi(Side *o, Side *i)
+{
+	double		nd_o = o->nd_filled,
+				nd_i = nd_filled_rows(i);	/* clamped to i's rows */
+	double		matchfreq = 0,
+				uncertain;
+	int			nmatch = 0;
+	int			a = 0,
+				b = 0;
+	int			clamped;
+
+	if (o->nmcv == 0 || i->nmcv == 0)
+		return (nd_o <= nd_i) ? o->filled : o->filled * nd_i / nd_o;
+
+	/* of i's MCVs, only as many of the most common as i can still hold */
+	clamped = (int) Min((double) i->nmcv, nd_i);
+	while (a < o->nmcv && b < i->nmcv)
+	{
+		int			c = bytea_cmp(&o->mcv[a], &i->mcv[b]);
+
+		if (c == 0)
+		{
+			if (i->mcvrank[b] < clamped)
+			{
+				matchfreq += o->mcvfreq[a];
+				nmatch++;
+			}
+			a++;
+			b++;
+		}
+		else if (c < 0)
+			a++;
+		else
+			b++;
+	}
+	matchfreq = Min(matchfreq, o->filled);
+	uncertain = o->filled - matchfreq;
+	nd_o -= nmatch;
+	nd_i -= nmatch;
+	if (nd_o <= nd_i || nd_i < 0)
+		return matchfreq + uncertain;
+	return matchfreq + uncertain * nd_i / nd_o;
+}
+
 /* does the inner side keep at least one empty value after its restrictions */
 static double
 has_empty(Side *s)
@@ -270,20 +349,20 @@ clause_sel(Side *o, Side *i, JoinType jointype)
 {
 	bool		semi = (jointype == JOIN_SEMI || jointype == JOIN_ANTI);
 
-	/* reference -> its target */
+	/* reference -> its target: a filled value is one id of the key */
 	if (o->is_ref && i->is_key)
 	{
 		if (!semi)
-			return o->filled / i->tuples;
+			return o->filled / i->nd_key;
 		/* filled rows of o find their target if it passed i's restrictions */
 		return o->filled * Min(1.0, i->rows / i->tuples);
 	}
 	if (i->is_ref && o->is_key)
 	{
 		if (!semi)
-			return i->filled / o->tuples;
-		/* rows of the target referred to by what is left of i */
-		return Min(1.0, nd_filled_rows(i) / o->tuples);
+			return i->filled / o->nd_key;
+		/* ids of the target referred to by what is left of i */
+		return Min(1.0, nd_filled_rows(i) / o->nd_key);
 	}
 
 	if (!o->is_ref || !i->is_ref)
@@ -292,8 +371,7 @@ clause_sel(Side *o, Side *i, JoinType jointype)
 	/* reference = reference */
 	if (!semi)
 		return o->empty * i->empty + filled_inner(o, i);
-	return o->empty * has_empty(i) +
-		o->filled * Min(1.0, nd_filled_rows(i) / o->nd_filled);
+	return o->empty * has_empty(i) + filled_semi(o, i);
 }
 
 static void
@@ -328,6 +406,17 @@ identify(PlannerInfo *root, Side *s)
 	return true;
 }
 
+/* the relation of a set of relids, base or join, or NULL */
+static RelOptInfo *
+input_rel(PlannerInfo *root, Relids relids)
+{
+	int			relid;
+
+	if (bms_get_singleton_member(relids, &relid))
+		return find_base_rel_noerr(root, relid);
+	return find_join_rel(root, relids);
+}
+
 /*
  * Selectivity of "a = b" for a join (varRelid = 0), or -1 to leave it to
  * the server.
@@ -352,10 +441,21 @@ p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause, JoinType jointype,
 		load_side(root, &s1) && load_side(root, &s2))
 	{
 		/* for a semi join the outer side comes first, as in eqjoinsel() */
-		if (reversed)
-			sel = clause_sel(&s2, &s1, jointype);
-		else
-			sel = clause_sel(&s1, &s2, jointype);
+		Side	   *o = reversed ? &s2 : &s1;
+		Side	   *i = reversed ? &s1 : &s2;
+
+		/*
+		 * The inner side of a semi join is the whole min_righthand: as in
+		 * eqjoinsel_semi(), it holds no more values than its rows.
+		 */
+		if (jointype == JOIN_SEMI || jointype == JOIN_ANTI)
+		{
+			RelOptInfo *irel = input_rel(root, sjinfo->min_righthand);
+
+			if (irel != NULL && irel->rows > 0)
+				i->rows = Min(i->rows, irel->rows);
+		}
+		sel = clause_sel(o, i, jointype);
 	}
 
 	ReleaseVariableStats(vd1);
@@ -392,38 +492,29 @@ p1c_param_clause_sel(PlannerInfo *root, OpExpr *clause, int varRelid)
 		(s1.is_ref || s2.is_ref))
 	{
 		Var		   *v1 = (Var *) s1.vd.var;
+		Var		   *v2 = (Var *) s2.vd.var;
 
 		if (v1->varno == varRelid)
 		{
 			scan = &s1;
 			outer = &s2;
 		}
-		else
+		else if (v2->varno == varRelid)
 		{
 			scan = &s2;
 			outer = &s1;
 		}
+		else
+			scan = outer = NULL;
 
-		/* a scan of the target by its key is estimated well by the server */
-		if (scan->is_ref && (outer->is_key || outer->is_ref) &&
+		/*
+		 * Rows of the scanned table per value of the outer side: the join
+		 * selectivity, so that a parameterized path and the join agree.  A
+		 * scan of the target by its key is estimated well by the server.
+		 */
+		if (scan != NULL && !scan->is_key &&
 			load_side(root, scan) && load_side(root, outer))
-		{
-			if (outer->is_key)
-			{
-				/* a filled id from the target: rows that refer to it */
-				sel = scan->filled / scan->nd_filled;
-			}
-			else
-			{
-				double		oe = outer->empty,
-							of = outer->filled;
-
-				/* an empty value meets the empties, a filled one its object */
-				if (oe + of > 0)
-					sel = (oe * scan->empty + of * scan->filled / scan->nd_filled) /
-						(oe + of);
-			}
-		}
+			sel = clause_sel(scan, outer, JOIN_INNER);
 	}
 
 	ReleaseVariableStats(vd1);
