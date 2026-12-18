@@ -3,10 +3,20 @@
  * estimate.c
  *	  The function the detour of clauselist_selectivity_ext() jumps to.
  *
- * This is where the estimation of clauses on 1C strict references will go:
- * a strict reference compared with the id of its target table, or with
- * another strict reference.  The clauses are only classified so far; every
- * list goes to the server's own function unchanged.
+ * Join clauses on 1C strict references (a strict reference compared with
+ * the id of its target table, or with another strict reference) are
+ * estimated by join.c; everything else is left to the server.
+ *
+ * For a join (varRelid = 0) the estimate is written into the clause's
+ * RestrictInfo cache, norm_selec or outer_selec, and the whole list goes to
+ * the server's function unchanged: clause_selectivity_ext() returns a cached
+ * value as it is, and the server combines the clauses its own way.  Other
+ * callers of clause_selectivity() (approx_tuple_count() in hash and merge
+ * join costing) see the same value.
+ *
+ * In a parameterized scan (varRelid <> 0) a join clause is not cacheable:
+ * its selectivity is per value of the outer side.  Our clauses are then
+ * estimated here, and the rest of the list goes to the server.
  *
  * Copyright (c) 2026, Andrei Lepikhov
  *
@@ -17,6 +27,7 @@
 #include "catalog/pg_type_d.h"
 #include "nodes/pathnodes.h"
 #include "parser/parsetree.h"
+#include "utils/selfuncs.h"
 #include "utils/typcache.h"
 
 #include "pg_1cref.h"
@@ -85,12 +96,15 @@ classify(PlannerInfo *root, Node *clause)
 
 		if (op->opno != bytea_eq_opr || list_length(op->args) != 2)
 			return CLAUSE_OTHER;
-		l = linitial(op->args);
-		r = lsecond(op->args);
+		l = strip_relabel(linitial(op->args));
+		r = strip_relabel(lsecond(op->args));
 		if (is_pseudo_const(l) || is_pseudo_const(r))
 			return (is_strict_ref(root, l) || is_strict_ref(root, r)) ?
 				CLAUSE_REF_CONST : CLAUSE_OTHER;
-		if (is_strict_ref(root, l) || is_strict_ref(root, r))
+		/* two columns of two relations, at least one a strict reference */
+		if (IsA(l, Var) && IsA(r, Var) &&
+			((Var *) l)->varno != ((Var *) r)->varno &&
+			(is_strict_ref(root, l) || is_strict_ref(root, r)))
 			return CLAUSE_REF_JOIN;
 		return CLAUSE_OTHER;
 	}
@@ -112,6 +126,9 @@ p1c_clauselist(PlannerInfo *root, List *clauses, int varRelid,
 			   bool use_extended_stats)
 {
 	ListCell   *lc;
+	List	   *rest = NIL;
+	Selectivity ours = 1.0;
+	bool		took = false;
 
 	if (!p1c_enabled || root == NULL || root->simple_rte_array == NULL)
 		return p1c_orig_clauselist(root, clauses, varRelid, jointype, sjinfo,
@@ -122,7 +139,12 @@ p1c_clauselist(PlannerInfo *root, List *clauses, int varRelid,
 
 	foreach(lc, clauses)
 	{
-		switch (classify(root, (Node *) lfirst(lc)))
+		Node	   *node = (Node *) lfirst(lc);
+		RestrictInfo *rinfo = IsA(node, RestrictInfo) ? (RestrictInfo *) node : NULL;
+		OpExpr	   *op;
+		double		sel;
+
+		switch (classify(root, node))
 		{
 			case CLAUSE_OTHER:
 				break;
@@ -147,11 +169,49 @@ p1c_clauselist(PlannerInfo *root, List *clauses, int varRelid,
 				break;
 
 			case CLAUSE_REF_JOIN:
-				/* to be estimated: reference = target id, reference = reference */
+				op = (OpExpr *) (rinfo ? (Node *) rinfo->clause : node);
+				if (varRelid == 0)
+				{
+					Selectivity *cache;
+
+					/*
+					 * A join.  Without a SpecialJoinInfo the server takes the
+					 * clause for a restriction; so do we.
+					 */
+					if (rinfo == NULL || sjinfo == NULL)
+						break;
+					cache = (jointype == JOIN_INNER) ?
+						&rinfo->norm_selec : &rinfo->outer_selec;
+					if (*cache >= 0)
+						break;	/* estimated before, or redundant (> 1) */
+					sel = p1c_join_clause_sel(root, op, jointype, sjinfo);
+					if (sel >= 0)
+						*cache = sel;
+				}
+				else
+				{
+					sel = p1c_param_clause_sel(root, op, varRelid);
+					if (sel >= 0)
+					{
+						ours *= sel;
+						took = true;
+						continue;	/* not passed to the server */
+					}
+				}
 				break;
 		}
+		rest = lappend(rest, node);
 	}
 
-	return p1c_orig_clauselist(root, clauses, varRelid, jointype, sjinfo,
-							   use_extended_stats);
+	if (!took)
+	{
+		list_free(rest);
+		return p1c_orig_clauselist(root, clauses, varRelid, jointype, sjinfo,
+								   use_extended_stats);
+	}
+	ours *= p1c_orig_clauselist(root, rest, varRelid, jointype, sjinfo,
+								use_extended_stats);
+	list_free(rest);
+	CLAMP_PROBABILITY(ours);
+	return ours;
 }

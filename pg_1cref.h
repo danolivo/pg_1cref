@@ -63,6 +63,12 @@ typedef struct StrictRefs
 
 extern const StrictRefs *p1c_strict_refs(Oid relid);
 
+/* join.c */
+extern double p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause,
+								  JoinType jointype, SpecialJoinInfo *sjinfo);
+extern double p1c_param_clause_sel(PlannerInfo *root, OpExpr *clause,
+								   int varRelid);
+
 /* ------------------------------------------------------------------------
  * Settings (pg_1cref.c)
  * ------------------------------------------------------------------------
