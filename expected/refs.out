@@ -1,0 +1,82 @@
+--
+-- Reference columns as the estimator sees them, by the 1C naming scheme:
+-- single-kind references and the key.  Targets are not looked up.
+--
+CREATE TABLE _accumrg10 (
+	_recordertref bytea, _recorderrref bytea,	-- multi-kind: not used
+	_fld11rref bytea,							-- single-kind
+	_fld12_type bytea, _fld12_rtref bytea, _fld12_rrref bytea,	-- composite: not used
+	_document5_idrref bytea,					-- owner of a tabular section
+	_n int);
+SELECT * FROM pg_1cref_refs('_accumrg10') ORDER BY attnum;
+      attname      | attnum |   role    
+-------------------+--------+-----------
+ _fld11rref        |      3 | reference
+ _document5_idrref |      7 | reference
+(2 rows)
+
+-- A target: the key, and a reference to itself
+CREATE TABLE _reference20 (_idrref bytea, _fld2488 numeric, _parentidrref bytea,
+	_description text);
+SELECT * FROM pg_1cref_refs('_reference20') ORDER BY attnum;
+    attname    | attnum |   role    
+---------------+--------+-----------
+ _idrref       |      1 | key
+ _parentidrref |      3 | reference
+(2 rows)
+
+-- Change tracking of an exchange plan: _idrref is the changed object
+CREATE TABLE _referencechngr21 (_nodetref bytea, _noderref bytea,
+	_messageno numeric, _idrref bytea);
+SELECT * FROM pg_1cref_refs('_referencechngr21') ORDER BY attnum;
+ attname | attnum |   role    
+---------+--------+-----------
+ _idrref |      4 | reference
+(1 row)
+
+-- A temporary table has no key
+CREATE TEMP TABLE tt1 (_q_000_f_000rref bytea,
+	_q_000_f_001tref bytea, _q_000_f_001rref bytea, _idrref bytea);
+SELECT * FROM pg_1cref_refs('tt1') ORDER BY attnum;
+     attname      | attnum |   role    
+------------------+--------+-----------
+ _q_000_f_000rref |      1 | reference
+(1 row)
+
+-- The cache follows DDL
+ALTER TABLE _accumrg10 ADD COLUMN _fld13rref bytea;
+SELECT * FROM pg_1cref_refs('_accumrg10') ORDER BY attnum;
+      attname      | attnum |   role    
+-------------------+--------+-----------
+ _fld11rref        |      3 | reference
+ _document5_idrref |      7 | reference
+ _fld13rref        |      9 | reference
+(3 rows)
+
+ALTER TABLE _accumrg10 ADD COLUMN _fld11tref bytea;	-- _fld11 becomes multi-kind
+SELECT * FROM pg_1cref_refs('_accumrg10') ORDER BY attnum;
+      attname      | attnum |   role    
+-------------------+--------+-----------
+ _document5_idrref |      7 | reference
+ _fld13rref        |      9 | reference
+(2 rows)
+
+-- A temporary table dropped and created again under the same name
+DROP TABLE tt1;
+CREATE TEMP TABLE tt1 (_q_000_f_005rref bytea);
+SELECT * FROM pg_1cref_refs('tt1') ORDER BY attnum;
+     attname      | attnum |   role    
+------------------+--------+-----------
+ _q_000_f_005rref |      1 | reference
+(1 row)
+
+-- Columns of other types are neither references nor keys
+CREATE TABLE p1 (xrref text, _idrref int);
+SELECT count(*) FROM pg_1cref_refs('p1');
+ count 
+-------
+     0
+(1 row)
+
+DROP TABLE _accumrg10, _reference20, _referencechngr21, p1;
+DROP TABLE tt1;

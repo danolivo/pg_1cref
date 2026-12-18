@@ -1,21 +1,26 @@
 /*-------------------------------------------------------------------------
  *
  * join.c
- *	  Selectivity of a join clause on 1C strict references.
+ *	  Selectivity of a join clause on 1C references.
  *
- * A strict reference A.f names one target table T (strictref.c).  A filled
- * value is the id of exactly one row of T; the empty value (sixteen zero
- * bytes) is the id of no row and equals only other empty values.  Three
- * forms of a join clause follow:
+ * A single-kind reference holds the id of one object of one table, or the
+ * empty value (sixteen zero bytes), which is the id of no object and equals
+ * only other empty values.  Which table is not looked up: 1C compares a
+ * single-kind reference without a type check only with the id of the table
+ * it refers to, or with another reference of the same type (refcache.c).
+ * Two forms of a join clause follow:
  *
  *	 A.f = T._idrref	   reference -> its target: a declared foreign key, as
  *						   the core treats one, except that empty references
  *						   match nothing
- *	 A.f = B.g, same T	   empty matches empty; filled values come from one
- *						   domain and are matched as the core matches two
- *						   columns, without the empty value
- *	 A.f = B.g, T1 <> T2   filled values of two tables never coincide (ids are
- *						   unique across the infobase): only empties match
+ *	 A.f = B.g			   two references to one table: empty matches empty;
+ *						   filled values come from one domain and are matched
+ *						   as the core matches two columns, without the empty
+ *						   value
+ *
+ * Either side may be a temporary table: 1C builds them with the same column
+ * names, and they have statistics once 1C runs ANALYZE on them.  Without
+ * statistics the clause is left to the server.
  *
  * _idrref of a 1C table is the object id.  It is unique in practice, though
  * the unique index often includes the data separator (_fld2488, _idrref), so
@@ -51,8 +56,8 @@ typedef struct Side
 	VariableStatData vd;
 	Oid			relid;			/* table of the column */
 	AttrNumber	att;
-	Oid			target;			/* target if a strict reference, else 0 */
-	bool		is_key;			/* the column is _idrref of its table */
+	bool		is_ref;			/* a single-kind reference */
+	bool		is_key;			/* the object id of its table */
 
 	double		nullfrac;
 	double		empty;			/* share of empty references */
@@ -266,14 +271,14 @@ clause_sel(Side *o, Side *i, JoinType jointype)
 	bool		semi = (jointype == JOIN_SEMI || jointype == JOIN_ANTI);
 
 	/* reference -> its target */
-	if (o->target != InvalidOid && i->is_key && i->relid == o->target)
+	if (o->is_ref && i->is_key)
 	{
 		if (!semi)
 			return o->filled / i->tuples;
 		/* filled rows of o find their target if it passed i's restrictions */
 		return o->filled * Min(1.0, i->rows / i->tuples);
 	}
-	if (i->target != InvalidOid && o->is_key && o->relid == i->target)
+	if (i->is_ref && o->is_key)
 	{
 		if (!semi)
 			return i->filled / o->tuples;
@@ -281,13 +286,10 @@ clause_sel(Side *o, Side *i, JoinType jointype)
 		return Min(1.0, nd_filled_rows(i) / o->tuples);
 	}
 
-	if (o->target == InvalidOid || i->target == InvalidOid)
+	if (!o->is_ref || !i->is_ref)
 		return -1;
 
 	/* reference = reference */
-	if (o->target != i->target)
-		return semi ? o->empty * has_empty(i) : o->empty * i->empty;
-
 	if (!semi)
 		return o->empty * i->empty + filled_inner(o, i);
 	return o->empty * has_empty(i) +
@@ -301,13 +303,13 @@ init_side(Side *s, VariableStatData *vd)
 	s->vd = *vd;				/* released by the caller through its own copy */
 }
 
-/* fill identity of the side: table, column, target, key */
+/* fill identity of the side: table, column, reference or key */
 static bool
 identify(PlannerInfo *root, Side *s)
 {
 	Var		   *var;
 	RangeTblEntry *rte;
-	const StrictRefs *refs;
+	const RefCols *c;
 
 	if (s->vd.var == NULL || !IsA(s->vd.var, Var))
 		return false;
@@ -320,11 +322,9 @@ identify(PlannerInfo *root, Side *s)
 		return false;
 	s->relid = rte->relid;
 	s->att = var->varattno;
-	refs = p1c_strict_refs(s->relid);
-	for (int k = 0; k < refs->n; k++)
-		if (refs->refs[k].att == s->att)
-			s->target = refs->refs[k].target;
-	s->is_key = (s->att > 0 && get_attnum(s->relid, "_idrref") == s->att);
+	c = p1c_ref_cols(s->relid);
+	s->is_ref = p1c_is_ref(c, s->att);
+	s->is_key = (s->att > 0 && s->att == c->key);
 	return true;
 }
 
@@ -348,7 +348,7 @@ p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause, JoinType jointype,
 	init_side(&s2, &vd2);
 
 	if (identify(root, &s1) && identify(root, &s2) &&
-		(s1.target != InvalidOid || s2.target != InvalidOid) &&
+		(s1.is_ref || s2.is_ref) &&
 		load_side(root, &s1) && load_side(root, &s2))
 	{
 		/* for a semi join the outer side comes first, as in eqjoinsel() */
@@ -389,7 +389,7 @@ p1c_param_clause_sel(PlannerInfo *root, OpExpr *clause, int varRelid)
 	init_side(&s2, &vd2);
 
 	if (identify(root, &s1) && identify(root, &s2) &&
-		(s1.target != InvalidOid || s2.target != InvalidOid))
+		(s1.is_ref || s2.is_ref))
 	{
 		Var		   *v1 = (Var *) s1.vd.var;
 
@@ -405,27 +405,23 @@ p1c_param_clause_sel(PlannerInfo *root, OpExpr *clause, int varRelid)
 		}
 
 		/* a scan of the target by its key is estimated well by the server */
-		if (!scan->is_key && load_side(root, scan) && load_side(root, outer))
+		if (scan->is_ref && (outer->is_key || outer->is_ref) &&
+			load_side(root, scan) && load_side(root, outer))
 		{
-			if (scan->target != InvalidOid && outer->is_key &&
-				outer->relid == scan->target)
+			if (outer->is_key)
 			{
 				/* a filled id from the target: rows that refer to it */
 				sel = scan->filled / scan->nd_filled;
 			}
-			else if (scan->target != InvalidOid && outer->target != InvalidOid)
+			else
 			{
 				double		oe = outer->empty,
 							of = outer->filled;
 
+				/* an empty value meets the empties, a filled one its object */
 				if (oe + of > 0)
-				{
-					/* an empty value meets the empties, a filled one its object */
-					sel = oe * scan->empty;
-					if (scan->target == outer->target)
-						sel += of * scan->filled / scan->nd_filled;
-					sel /= (oe + of);
-				}
+					sel = (oe * scan->empty + of * scan->filled / scan->nd_filled) /
+						(oe + of);
 			}
 		}
 	}

@@ -1,75 +1,15 @@
 --
--- Join clauses on strict references: estimates with the module and without,
--- against the actual row counts.
--- dbschema is read once per backend, at the first question about a
--- permanent table: it is created first.
+-- Join clauses on single-kind references, permanent and temporary tables:
+-- estimates with the module and without, against the actual row counts.
 --
-CREATE TABLE dbschema (serializeddata bytea NOT NULL);
-INSERT INTO dbschema SELECT convert_to($$
-{0,
-{4,
-{"Reference50","N",50,"",
-{1,
-{"ID",0,
-{1,
-{"R",0,0,"Reference50",2}
-},"",0}
-},
-{0},
-{0},1,"R",
-{0},
-{0},"",0,0},
-{"Reference60","N",60,"",
-{1,
-{"ID",0,
-{1,
-{"R",0,0,"Reference60",2}
-},"",0}
-},
-{0},
-{0},1,"R",
-{0},
-{0},"",0,0},
-{"AccumRg51","N",51,"",
-{2,
-{"Fld52",0,
-{1,
-{"R",0,0,"Reference50",3}
-},"",0},
-{"Fld53",0,
-{1,
-{"R",0,0,"Reference60",3}
-},"",0}
-},
-{0},
-{0},1,"S",
-{0},
-{0},"",0,0},
-{"InfoRg54","N",54,"",
-{1,
-{"Fld55",0,
-{1,
-{"R",0,0,"Reference50",3}
-},"",0}
-},
-{0},
-{0},1,"S",
-{0},
-{0},"",0,0}
-}
-}$$, 'UTF8');
-
--- targets: 1000 objects of kind 50, 300 of kind 60
+-- the target: 1000 objects of kind 50
 CREATE TABLE _reference50 (_idrref bytea, _fld2488 numeric);
 INSERT INTO _reference50 SELECT ref(i), 0 FROM generate_series(1, 1000) i;
 CREATE UNIQUE INDEX ON _reference50 (_fld2488, _idrref);	-- as 1C builds it
-CREATE TABLE _reference60 (_idrref bytea PRIMARY KEY);
-INSERT INTO _reference60 SELECT ref(5000 + i) FROM generate_series(0, 299) i;
--- a register: half of _fld52 empty, a quarter of _fld53 empty
-CREATE TABLE _accumrg51 (_fld52rref bytea, _fld53rref bytea, _n int);
+-- a register: half of _fld52 empty
+CREATE TABLE _accumrg51 (_fld52rref bytea, _n int);
 INSERT INTO _accumrg51
-SELECT CASE WHEN i % 2 = 0 THEN ref(0) ELSE ref(1 + i % 1000) END,
-	   CASE WHEN i % 4 = 0 THEN ref(0) ELSE ref(5000 + i % 300) END, i
+SELECT CASE WHEN i % 2 = 0 THEN ref(0) ELSE ref(1 + i % 1000) END, i
 FROM generate_series(1, 20000) i;
 CREATE INDEX ON _accumrg51 (_fld52rref);
 -- another table referring to kind 50: a fifth empty
@@ -77,10 +17,21 @@ CREATE TABLE _inforg54 (_fld55rref bytea, _n int);
 INSERT INTO _inforg54
 SELECT CASE WHEN i % 5 = 0 THEN ref(0) ELSE ref(1 + i % 400) END, i
 FROM generate_series(1, 3000) i;
-VACUUM ANALYZE _reference50, _reference60, _accumrg51, _inforg54;
+VACUUM ANALYZE _reference50, _accumrg51, _inforg54;
 
-SELECT relname, attname, target FROM pg_class c, pg_1cref_strict_refs(c.oid)
-WHERE relname IN ('_accumrg51', '_inforg54') ORDER BY 1, 2;
+-- temporary tables as 1C builds them: references to kind 50
+CREATE TEMP TABLE tt1 (_q_000_f_000rref bytea);
+INSERT INTO tt1
+SELECT CASE WHEN i % 4 = 0 THEN ref(0) ELSE ref(1 + i % 200) END
+FROM generate_series(1, 2000) i;
+CREATE TEMP TABLE tt2 (_q_000_f_000rref bytea);
+INSERT INTO tt2
+SELECT CASE WHEN i % 10 = 0 THEN ref(0) ELSE ref(101 + i % 200) END
+FROM generate_series(1, 1000) i;
+ANALYZE tt1, tt2;
+
+SELECT relname, attname, role FROM pg_class c, pg_1cref_refs(c.oid)
+WHERE relname IN ('_accumrg51', '_inforg54', '_reference50', 'tt1') ORDER BY 1, 2;
 
 -- estimated rows of the whole query, or of the scan of one table
 CREATE FUNCTION est(q text, rel text DEFAULT NULL) RETURNS bigint LANGUAGE plpgsql AS $$
@@ -108,8 +59,8 @@ INSERT INTO q VALUES
 	  WHERE t._idrref < '\x00000000000000000000000000000065'$$),
  (3, 'reference = reference, same target',
 	$$SELECT 1 FROM _accumrg51 a JOIN _inforg54 b ON a._fld52rref = b._fld55rref$$),
- (4, 'reference = reference, different targets',
-	$$SELECT 1 FROM _accumrg51 a JOIN _inforg54 b ON a._fld53rref = b._fld55rref$$),
+ (4, 'temporary reference -> target',
+	$$SELECT 1 FROM tt1 JOIN _reference50 t ON tt1._q_000_f_000rref = t._idrref$$),
  (5, 'semi: targets referred to',
 	$$SELECT 1 FROM _reference50 t WHERE EXISTS (SELECT 1 FROM _accumrg51 a WHERE a._fld52rref = t._idrref)$$),
  (6, 'anti: targets not referred to',
@@ -119,7 +70,13 @@ INSERT INTO q VALUES
  (8, 'anti: references without a target',
 	$$SELECT 1 FROM _accumrg51 a WHERE NOT EXISTS (SELECT 1 FROM _reference50 t WHERE t._idrref = a._fld52rref)$$),
  (9, 'semi: reference = reference, same target',
-	$$SELECT 1 FROM _inforg54 b WHERE EXISTS (SELECT 1 FROM _accumrg51 a WHERE a._fld52rref = b._fld55rref)$$);
+	$$SELECT 1 FROM _inforg54 b WHERE EXISTS (SELECT 1 FROM _accumrg51 a WHERE a._fld52rref = b._fld55rref)$$),
+ (10, 'reference = temporary reference',
+	$$SELECT 1 FROM _accumrg51 a JOIN tt1 ON a._fld52rref = tt1._q_000_f_000rref$$),
+ (11, 'temporary = temporary reference',
+	$$SELECT 1 FROM tt1 JOIN tt2 ON tt1._q_000_f_000rref = tt2._q_000_f_000rref$$),
+ (12, 'anti: temporary references without a target',
+	$$SELECT 1 FROM tt1 WHERE NOT EXISTS (SELECT 1 FROM _reference50 t WHERE t._idrref = tt1._q_000_f_000rref)$$);
 
 SET pg_1cref.enabled = off;
 CREATE TEMP TABLE est_off AS SELECT id, est(sql) AS est FROM q;
@@ -148,4 +105,5 @@ RESET enable_seqscan;
 
 DROP TABLE q, est_off;
 DROP FUNCTION est(text, text), act(text);
-DROP TABLE _accumrg51, _inforg54, _reference50, _reference60, dbschema;
+DROP TABLE _accumrg51, _inforg54, _reference50;
+DROP TABLE tt1, tt2;

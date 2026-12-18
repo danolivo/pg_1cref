@@ -6,9 +6,10 @@
  * Module entry point, settings and SQL-callable functions.  The pieces:
  *
  *	 recognition.c	reference fields of a table, by the 1C naming scheme
- *	 strictref.c	single-kind references and their targets, from dbschema
+ *	 refcache.c		single-kind references and keys of a table, cached
  *	 detour.c		the runtime detour of clauselist_selectivity_ext()
- *	 estimate.c		the function the detour jumps to (passes through, so far)
+ *	 estimate.c		the function the detour jumps to: picks the clauses
+ *	 join.c			FK-like selectivity of a join clause on references
  *
  * Copyright (c) 2026, Andrei Lepikhov
  *

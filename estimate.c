@@ -3,9 +3,10 @@
  * estimate.c
  *	  The function the detour of clauselist_selectivity_ext() jumps to.
  *
- * Join clauses on 1C strict references (a strict reference compared with
- * the id of its target table, or with another strict reference) are
- * estimated by join.c; everything else is left to the server.
+ * Join clauses on 1C single-kind references (a reference compared with an
+ * object id, or with another single-kind reference) are estimated by
+ * join.c; everything else is left to the server.  Permanent and temporary
+ * tables are treated alike (refcache.c).
  *
  * For a join (varRelid = 0) the estimate is written into the clause's
  * RestrictInfo cache, norm_selec or outer_selec, and the whole list goes to
@@ -34,9 +35,9 @@
 
 typedef enum ClauseKind
 {
-	CLAUSE_OTHER,				/* not a clause on a strict reference */
-	CLAUSE_REF_CONST,			/* strict reference = constant(s): declined */
-	CLAUSE_REF_JOIN				/* strict reference = column of another relation */
+	CLAUSE_OTHER,				/* not a clause on a single-kind reference */
+	CLAUSE_REF_CONST,			/* reference = constant(s): declined */
+	CLAUSE_REF_JOIN				/* reference = column of another relation */
 } ClauseKind;
 
 static Oid	bytea_eq_opr = InvalidOid;
@@ -49,13 +50,12 @@ strip_relabel(Node *n)
 	return n;
 }
 
-/* is this node a Var of a base table column that is a strict reference? */
+/* is this node a Var of a base table column that is a single-kind reference? */
 static bool
-is_strict_ref(PlannerInfo *root, Node *n)
+is_ref(PlannerInfo *root, Node *n)
 {
 	Var		   *var;
 	RangeTblEntry *rte;
-	const StrictRefs *refs;
 
 	n = strip_relabel(n);
 	if (n == NULL || !IsA(n, Var))
@@ -67,11 +67,7 @@ is_strict_ref(PlannerInfo *root, Node *n)
 	rte = root->simple_rte_array[var->varno];
 	if (rte == NULL || rte->rtekind != RTE_RELATION)
 		return false;
-	refs = p1c_strict_refs(rte->relid);
-	for (int i = 0; i < refs->n; i++)
-		if (refs->refs[i].att == var->varattno)
-			return true;
-	return false;
+	return p1c_is_ref(p1c_ref_cols(rte->relid), var->varattno);
 }
 
 /* a constant for the purpose of the estimate: a Const or a parameter */
@@ -99,12 +95,12 @@ classify(PlannerInfo *root, Node *clause)
 		l = strip_relabel(linitial(op->args));
 		r = strip_relabel(lsecond(op->args));
 		if (is_pseudo_const(l) || is_pseudo_const(r))
-			return (is_strict_ref(root, l) || is_strict_ref(root, r)) ?
+			return (is_ref(root, l) || is_ref(root, r)) ?
 				CLAUSE_REF_CONST : CLAUSE_OTHER;
-		/* two columns of two relations, at least one a strict reference */
+		/* two columns of two relations, at least one a single-kind reference */
 		if (IsA(l, Var) && IsA(r, Var) &&
 			((Var *) l)->varno != ((Var *) r)->varno &&
-			(is_strict_ref(root, l) || is_strict_ref(root, r)))
+			(is_ref(root, l) || is_ref(root, r)))
 			return CLAUSE_REF_JOIN;
 		return CLAUSE_OTHER;
 	}
@@ -114,7 +110,7 @@ classify(PlannerInfo *root, Node *clause)
 		ScalarArrayOpExpr *sa = (ScalarArrayOpExpr *) clause;
 
 		if (sa->opno == bytea_eq_opr && sa->useOr &&
-			list_length(sa->args) == 2 && is_strict_ref(root, linitial(sa->args)))
+			list_length(sa->args) == 2 && is_ref(root, linitial(sa->args)))
 			return CLAUSE_REF_CONST;
 	}
 	return CLAUSE_OTHER;

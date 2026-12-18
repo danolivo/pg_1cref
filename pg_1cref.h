@@ -45,23 +45,20 @@ extern const char *ref_form_name(RefForm form);
 extern bool table_code(const char *relname, int32 *code);
 
 /* ------------------------------------------------------------------------
- * Strict references (strictref.c): single-kind reference fields with the
- * target table named by 1C's description of the database
+ * Reference columns of a table as the estimator sees them (refcache.c):
+ * single-kind references and the key.  Targets are not known: 1C's typing
+ * of its own queries is trusted instead.
  * ------------------------------------------------------------------------
  */
-typedef struct StrictRef
+typedef struct RefCols
 {
-	AttrNumber	att;			/* the "...rref" column */
-	Oid			target;			/* the table it refers to */
-} StrictRef;
+	AttrNumber	key;			/* "_idrref" as the object id, or 0 */
+	int			n;				/* single-kind reference columns */
+	AttrNumber	refs[FLEXIBLE_ARRAY_MEMBER];
+} RefCols;
 
-typedef struct StrictRefs
-{
-	int			n;
-	StrictRef	refs[FLEXIBLE_ARRAY_MEMBER];
-} StrictRefs;
-
-extern const StrictRefs *p1c_strict_refs(Oid relid);
+extern const RefCols *p1c_ref_cols(Oid relid);
+extern bool p1c_is_ref(const RefCols *c, AttrNumber att);
 
 /* join.c */
 extern double p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause,
