@@ -90,7 +90,19 @@ INSERT INTO q VALUES
  (13, 'semi: reference = temporary reference, hot values',
 	$$SELECT 1 FROM _accumrg56 a WHERE EXISTS (SELECT 1 FROM tt3 WHERE tt3._q_000_f_000rref = a._fld57rref)$$),
  (14, 'anti: reference = temporary reference, hot values',
-	$$SELECT 1 FROM _accumrg56 a WHERE NOT EXISTS (SELECT 1 FROM tt3 WHERE tt3._q_000_f_000rref = a._fld57rref)$$);
+	$$SELECT 1 FROM _accumrg56 a WHERE NOT EXISTS (SELECT 1 FROM tt3 WHERE tt3._q_000_f_000rref = a._fld57rref)$$),
+ (15, 'reference <> empty -> target',
+	$$SELECT 1 FROM _accumrg51 a JOIN _reference50 t ON a._fld52rref = t._idrref
+	  WHERE a._fld52rref <> '\x00000000000000000000000000000000'$$),
+ (16, 'reference <> empty = reference',
+	$$SELECT 1 FROM _accumrg51 a JOIN _inforg54 b ON a._fld52rref = b._fld55rref
+	  WHERE a._fld52rref <> '\x00000000000000000000000000000000'$$),
+ (17, 'reference NOT IN (empty, ...) = temporary reference',
+	$$SELECT 1 FROM _accumrg51 a JOIN tt1 ON a._fld52rref = tt1._q_000_f_000rref
+	  WHERE a._fld52rref NOT IN ('\x00000000000000000000000000000000', '\x00000000000000000000000000000002')$$),
+ (18, 'reference = empty, left join reference',
+	$$SELECT 1 FROM _accumrg51 a LEFT JOIN _inforg54 b ON a._fld52rref = b._fld55rref
+	  WHERE a._fld52rref = '\x00000000000000000000000000000000' AND a._n < 100$$);
 
 SET pg_1cref.enabled = off;
 CREATE TEMP TABLE est_off AS SELECT id, est(sql) AS est FROM q;
@@ -114,6 +126,19 @@ SELECT est($$SELECT 1 FROM _reference50 t JOIN _accumrg51 a ON a._fld52rref = t.
 		   '_accumrg51') AS pg_1cref,
 	   (SELECT count(*) / 10.0 FROM _reference50 t JOIN _accumrg51 a ON a._fld52rref = t._idrref
 		WHERE t._fld2488 = 0 AND t._idrref < '\x0000000000000000000000000000000b') AS actual_per_probe;
+-- reference = reference: rows per probe, the outer side without empties;
+-- a filled value finds a typical share (the server counts the empties in)
+SET pg_1cref.enabled = off;
+SELECT est($$SELECT 1 FROM _inforg54 b JOIN _accumrg51 a ON a._fld52rref = b._fld55rref
+			 WHERE b._fld55rref <> '\x00000000000000000000000000000000' AND b._n < 100$$,
+		   '_accumrg51') AS server;
+RESET pg_1cref.enabled;
+SELECT est($$SELECT 1 FROM _inforg54 b JOIN _accumrg51 a ON a._fld52rref = b._fld55rref
+			 WHERE b._fld55rref <> '\x00000000000000000000000000000000' AND b._n < 100$$,
+		   '_accumrg51') AS pg_1cref,
+	   (SELECT round(count(*)::numeric / (SELECT count(*) FROM _inforg54 b WHERE b._fld55rref <> ref(0) AND b._n < 100), 1)
+		FROM _inforg54 b JOIN _accumrg51 a ON a._fld52rref = b._fld55rref
+		WHERE b._fld55rref <> ref(0) AND b._n < 100) AS actual_per_probe;
 RESET enable_hashjoin;
 RESET enable_mergejoin;
 RESET enable_material;

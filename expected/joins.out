@@ -94,29 +94,45 @@ INSERT INTO q VALUES
  (13, 'semi: reference = temporary reference, hot values',
 	$$SELECT 1 FROM _accumrg56 a WHERE EXISTS (SELECT 1 FROM tt3 WHERE tt3._q_000_f_000rref = a._fld57rref)$$),
  (14, 'anti: reference = temporary reference, hot values',
-	$$SELECT 1 FROM _accumrg56 a WHERE NOT EXISTS (SELECT 1 FROM tt3 WHERE tt3._q_000_f_000rref = a._fld57rref)$$);
+	$$SELECT 1 FROM _accumrg56 a WHERE NOT EXISTS (SELECT 1 FROM tt3 WHERE tt3._q_000_f_000rref = a._fld57rref)$$),
+ (15, 'reference <> empty -> target',
+	$$SELECT 1 FROM _accumrg51 a JOIN _reference50 t ON a._fld52rref = t._idrref
+	  WHERE a._fld52rref <> '\x00000000000000000000000000000000'$$),
+ (16, 'reference <> empty = reference',
+	$$SELECT 1 FROM _accumrg51 a JOIN _inforg54 b ON a._fld52rref = b._fld55rref
+	  WHERE a._fld52rref <> '\x00000000000000000000000000000000'$$),
+ (17, 'reference NOT IN (empty, ...) = temporary reference',
+	$$SELECT 1 FROM _accumrg51 a JOIN tt1 ON a._fld52rref = tt1._q_000_f_000rref
+	  WHERE a._fld52rref NOT IN ('\x00000000000000000000000000000000', '\x00000000000000000000000000000002')$$),
+ (18, 'reference = empty, left join reference',
+	$$SELECT 1 FROM _accumrg51 a LEFT JOIN _inforg54 b ON a._fld52rref = b._fld55rref
+	  WHERE a._fld52rref = '\x00000000000000000000000000000000' AND a._n < 100$$);
 SET pg_1cref.enabled = off;
 CREATE TEMP TABLE est_off AS SELECT id, est(sql) AS est FROM q;
 RESET pg_1cref.enabled;
 SELECT q.id, q.descr, o.est AS server, est(q.sql) AS pg_1cref, act(q.sql) AS actual
 FROM q JOIN est_off o USING (id) ORDER BY id;
- id |                       descr                       | server  | pg_1cref | actual  
-----+---------------------------------------------------+---------+----------+---------
-  1 | reference -> target                               |   20000 |    10000 |   10000
-  2 | reference -> target, target filtered              |    2000 |     1000 |    1000
-  3 | reference = reference, same target                | 6048000 |  6048000 | 6024000
-  4 | temporary reference -> target                     |    2000 |     1500 |    1500
-  5 | semi: targets referred to                         |     501 |      500 |     500
-  6 | anti: targets not referred to                     |     499 |      500 |     500
-  7 | semi: references with a target                    |   20000 |    10000 |   10000
-  8 | anti: references without a target                 |       1 |    10000 |   10000
-  9 | semi: reference = reference, same target          |    3000 |     3000 |    1800
- 10 | reference = temporary reference                   | 5030000 |  5030000 | 5020000
- 11 | temporary = temporary reference                   |   57500 |    57500 |   53500
- 12 | anti: temporary references without a target       |       1 |      500 |     500
- 13 | semi: reference = temporary reference, hot values |   18000 |    18000 |   18000
- 14 | anti: reference = temporary reference, hot values |   12000 |    12000 |   12000
-(14 rows)
+ id |                        descr                        | server  | pg_1cref | actual  
+----+-----------------------------------------------------+---------+----------+---------
+  1 | reference -> target                                 |   20000 |    10000 |   10000
+  2 | reference -> target, target filtered                |    2000 |     1000 |    1000
+  3 | reference = reference, same target                  | 6048000 |  6048000 | 6024000
+  4 | temporary reference -> target                       |    2000 |     1500 |    1500
+  5 | semi: targets referred to                           |     501 |      500 |     500
+  6 | anti: targets not referred to                       |     499 |      500 |     500
+  7 | semi: references with a target                      |   20000 |    10000 |   10000
+  8 | anti: references without a target                   |       1 |    10000 |   10000
+  9 | semi: reference = reference, same target            |    3000 |     3000 |    1800
+ 10 | reference = temporary reference                     | 5030000 |  5030000 | 5020000
+ 11 | temporary = temporary reference                     |   57500 |    57500 |   53500
+ 12 | anti: temporary references without a target         |       1 |      500 |     500
+ 13 | semi: reference = temporary reference, hot values   |   18000 |    18000 |   18000
+ 14 | anti: reference = temporary reference, hot values   |   12000 |    12000 |   12000
+ 15 | reference <> empty -> target                        |   10000 |    10000 |   10000
+ 16 | reference <> empty = reference                      | 3024000 |    48000 |   24000
+ 17 | reference NOT IN (empty, ...) = temporary reference | 2509970 |    29940 |   19800
+ 18 | reference = empty, left join reference              |   30000 |    30000 |   29400
+(18 rows)
 
 -- Parameterized scan of the register by the target id: rows per probe, on
 -- average over the probes (ten ids, five of them referred to)
@@ -142,6 +158,29 @@ SELECT est($$SELECT 1 FROM _reference50 t JOIN _accumrg51 a ON a._fld52rref = t.
  pg_1cref |  actual_per_probe   
 ----------+---------------------
        10 | 10.0000000000000000
+(1 row)
+
+-- reference = reference: rows per probe, the outer side without empties;
+-- a filled value finds a typical share (the server counts the empties in)
+SET pg_1cref.enabled = off;
+SELECT est($$SELECT 1 FROM _inforg54 b JOIN _accumrg51 a ON a._fld52rref = b._fld55rref
+			 WHERE b._fld55rref <> '\x00000000000000000000000000000000' AND b._n < 100$$,
+		   '_accumrg51') AS server;
+ server 
+--------
+     40
+(1 row)
+
+RESET pg_1cref.enabled;
+SELECT est($$SELECT 1 FROM _inforg54 b JOIN _accumrg51 a ON a._fld52rref = b._fld55rref
+			 WHERE b._fld55rref <> '\x00000000000000000000000000000000' AND b._n < 100$$,
+		   '_accumrg51') AS pg_1cref,
+	   (SELECT round(count(*)::numeric / (SELECT count(*) FROM _inforg54 b WHERE b._fld55rref <> ref(0) AND b._n < 100), 1)
+		FROM _inforg54 b JOIN _accumrg51 a ON a._fld52rref = b._fld55rref
+		WHERE b._fld55rref <> ref(0) AND b._n < 100) AS actual_per_probe;
+ pg_1cref | actual_per_probe 
+----------+------------------
+       20 |             10.0
 (1 row)
 
 RESET enable_hashjoin;

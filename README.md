@@ -15,7 +15,9 @@ A single-kind reference (`<f>rref` without a kind column) holds the id of one ob
 | `A.f = T._idrref` | a foreign key, as the core estimates one, except that empty references match nothing: filled share of `A.f` / rows of `T` |
 | `A.f = B.g` | empty matches empty; filled values matched as the core matches two columns, without the empty value |
 | semi and anti joins | the same models, per row of the outer side |
-| a parameterized scan | rows per value of the outer side: an id finds the rows that refer to it, an empty value the empties |
+| a parameterized scan | rows per value of the outer side: an id of the target finds the rows that refer to it (filled share / ids of the target); for two references an empty value finds the empties and a filled one a typical share (filled / n_distinct), as the server takes an unknown parameter |
+
+A restriction of the column on the empty value (`ref <> empty`, `ref NOT IN (...)`, `ref = empty`) is taken into account: the server already counts it in the rows of the table, so the distribution is the one of the rows that pass.
 
 Permanent and temporary tables are treated alike. `_idrref` is the key of a permanent table, except in the change-tracking tables of exchange plans (`_...ChngR<N>`), where it is a reference; a temporary table has no key. The empty share comes from the column's statistics (MCV list, or the first histogram bound); without statistics a clause is left to the server.
 

@@ -8,7 +8,8 @@ OBJS = \
 	detour.o \
 	estimate.o \
 	join.o \
-	refcache.o
+	refcache.o \
+	empty.o
 PGFILEDESC = "pg_1cref - FK-like selectivity for 1C reference clauses"
 
 EXTENSION = pg_1cref

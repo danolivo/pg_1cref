@@ -60,6 +60,16 @@ typedef struct RefCols
 extern const RefCols *p1c_ref_cols(Oid relid);
 extern bool p1c_is_ref(const RefCols *c, AttrNumber att);
 
+/* empty.c: what the restrictions of a column leave of the empty reference */
+typedef enum P1cEmpty
+{
+	P1C_EMPTY_ANY,				/* nothing known */
+	P1C_EMPTY_NONE,				/* filtered out: only filled values remain */
+	P1C_EMPTY_ONLY				/* only the empty value remains */
+} P1cEmpty;
+
+extern P1cEmpty p1c_empty_state(RelOptInfo *rel, Index varno, AttrNumber att);
+
 /* join.c */
 extern double p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause,
 								  JoinType jointype, SpecialJoinInfo *sjinfo);

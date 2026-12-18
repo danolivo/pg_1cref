@@ -23,8 +23,12 @@
  * temporary table has no key (refcache.c).  Without statistics on a
  * reference the clause is left to the server.
  *
- * In a parameterized scan the selectivity is the same as for the join: the
- * rows of the scanned side per row of the outer one.
+ * In a parameterized scan the rows per value of the outer side are estimated
+ * apart from the join (probe_sel()).
+ *
+ * A restriction of a column on the empty value ("ref <> empty") is taken
+ * into account (empty.c): the distribution is then the one of the rows that
+ * pass.
  *
  * _idrref of a 1C table is the object id.  It is unique in practice, though
  * the unique index often includes the data separator (_fld2488, _idrref), so
@@ -85,7 +89,13 @@ typedef struct Side
 	double	   *mcvfreq;
 	int		   *mcvrank;		/* position in the list by frequency */
 	double		mcvsum;
+	double		fscale;			/* MCV frequencies are of all rows; the share
+								 * among the rows a restriction leaves */
 } Side;
+
+/* an MCV frequency of a side among the rows its restrictions leave */
+#define FREQ(s, k)	((s)->mcvfreq[k] * (s)->fscale)
+#define MCVSUM(s)	((s)->mcvsum * (s)->fscale)
 
 static bool
 is_empty_ref(Datum d)
@@ -354,6 +364,32 @@ load_side(PlannerInfo *root, Side *s)
 	}
 	s->filled = Max(0.0, 1.0 - s->nullfrac - s->empty);
 	s->nd_filled = Max(1.0, nd - (s->empty > 0 ? 1 : 0));
+
+	/*
+	 * A restriction on the column itself ("ref <> empty", "ref = empty")
+	 * is already counted in the rows of the table; the selectivity of the
+	 * join must be the one among the rows it leaves.
+	 */
+	switch (p1c_empty_state(s->vd.rel, ((Var *) s->vd.var)->varno, s->att))
+	{
+		case P1C_EMPTY_NONE:
+			if (s->filled <= 0)
+				return false;	/* the statistics disagree: leave it */
+			s->fscale = 1.0 / s->filled;
+			s->nullfrac = 0;
+			s->empty = 0;
+			s->filled = 1.0;
+			break;
+		case P1C_EMPTY_ONLY:
+			s->nullfrac = 0;
+			s->empty = 1.0;
+			s->filled = 0;
+			s->nmcv = 0;
+			s->mcvsum = 0;
+			break;
+		case P1C_EMPTY_ANY:
+			break;
+	}
 	return true;
 }
 
@@ -386,9 +422,9 @@ filled_inner(Side *a, Side *b)
 
 		if (c == 0)
 		{
-			match_prod += a->mcvfreq[i] * b->mcvfreq[j];
-			match_a += a->mcvfreq[i];
-			match_b += b->mcvfreq[j];
+			match_prod += FREQ(a, i) * FREQ(b, j);
+			match_a += FREQ(a, i);
+			match_b += FREQ(b, j);
 			nmatch++;
 			i++;
 			j++;
@@ -398,10 +434,10 @@ filled_inner(Side *a, Side *b)
 		else
 			j++;
 	}
-	unmatch_a = a->mcvsum - match_a;
-	unmatch_b = b->mcvsum - match_b;
-	other_a = Max(0.0, a->filled - a->mcvsum);
-	other_b = Max(0.0, b->filled - b->mcvsum);
+	unmatch_a = MCVSUM(a) - match_a;
+	unmatch_b = MCVSUM(b) - match_b;
+	other_a = Max(0.0, a->filled - MCVSUM(a));
+	other_b = Max(0.0, b->filled - MCVSUM(b));
 
 	sel_a = match_prod;
 	if (b->nd_filled > b->nmcv)
@@ -453,7 +489,7 @@ filled_semi(Side *o, Side *i)
 		{
 			if (i->mcvrank[b] < clamped)
 			{
-				matchfreq += o->mcvfreq[a];
+				matchfreq += FREQ(o, a);
 				nmatch++;
 			}
 			a++;
@@ -519,6 +555,7 @@ init_side(Side *s, VariableStatData *vd)
 {
 	memset(s, 0, sizeof(Side));
 	s->vd = *vd;				/* released by the caller through its own copy */
+	s->fscale = 1.0;
 }
 
 /* fill identity of the side: table, column, reference or key */
@@ -568,6 +605,39 @@ input_rel(PlannerInfo *root, Relids relids)
 	if (bms_get_singleton_member(relids, &relid))
 		return find_base_rel_noerr(root, relid);
 	return find_join_rel(root, relids);
+}
+
+/*
+ * Rows of the scanned table per value of the outer side, in a
+ * parameterized scan.
+ *
+ * Which values the outer side sends is not known: its own restrictions
+ * and joins decide that, and the statistics of its column do not describe
+ * them.  So a filled value is taken as a typical one, as the server takes
+ * an unknown parameter (var_eq_non_const(): non-null share / n_distinct),
+ * and the frequencies of common values are not matched: the join estimate
+ * does match them, and on a filtered outer side it overstates the rows of
+ * a probe several times.  The path and the join then differ, as they do in
+ * the server.  What the module adds is the empty value:
+ *
+ *	 reference <- key	 an id of the target finds the rows referring to
+ *						 it: filled / ids of the target (a foreign key);
+ *						 not referred ids find nothing
+ *	 reference = reference	an empty value finds the empties, a filled one
+ *						 a typical share: e_out * e_scan +
+ *						 f_out * f_scan / n_distinct of filled values
+ *
+ * Without empty values the second form is the server's estimate.
+ */
+static double
+probe_sel(Side *scan, Side *outer)
+{
+	if (scan->is_ref && outer->is_key)
+		return scan->filled / outer->nd_key;
+	if (scan->is_ref && outer->is_ref)
+		return outer->empty * scan->empty +
+			outer->filled * scan->filled / scan->nd_filled;
+	return -1;
 }
 
 /*
@@ -660,14 +730,10 @@ p1c_param_clause_sel(PlannerInfo *root, OpExpr *clause, int varRelid)
 		else
 			scan = outer = NULL;
 
-		/*
-		 * Rows of the scanned table per value of the outer side: the join
-		 * selectivity, so that a parameterized path and the join agree.  A
-		 * scan of the target by its key is estimated well by the server.
-		 */
+		/* a scan of the target by its key is estimated well by the server */
 		if (scan != NULL && !scan->is_key &&
 			load_side(root, scan) && load_side(root, outer))
-			sel = clause_sel(scan, outer, JOIN_INNER);
+			sel = probe_sel(scan, outer);
 	}
 
 	ReleaseVariableStats(vd1);
