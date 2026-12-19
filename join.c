@@ -560,15 +560,21 @@ p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause, JoinType jointype,
 		/*
 		 * The inner side of a semi join is the whole min_righthand: as in
 		 * eqjoinsel_semi(), it holds no more values than its rows.
+		 *
+		 * Semi or inner is decided by sjinfo->jointype, as eqjoinsel() does,
+		 * not by the jointype argument: compute_semi_anti_join_factors()
+		 * passes JOIN_SEMI for an inner_unique inner join with that join's
+		 * own sjinfo, and the server answers it with the inner selectivity.
+		 * The argument only selects the cache slot (estimate.c).
 		 */
-		if (jointype == JOIN_SEMI || jointype == JOIN_ANTI)
+		if (sjinfo->jointype == JOIN_SEMI || sjinfo->jointype == JOIN_ANTI)
 		{
 			RelOptInfo *irel = input_rel(root, sjinfo->min_righthand);
 
 			if (irel != NULL && irel->rows > 0)
 				i->rows = Min(i->rows, irel->rows);
 		}
-		sel = clause_sel(o, i, jointype);
+		sel = clause_sel(o, i, sjinfo->jointype);
 	}
 
 	free_side(&s1);
