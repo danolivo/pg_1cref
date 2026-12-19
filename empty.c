@@ -23,6 +23,22 @@
  * IN-lists all work the same way.  Anything else is ignored.  The other
  * forms of references (multi-kind, composite) will ask the same question.
  *
+ * Only the estimate is corrected here; the query is not changed.  For
+ * "x.ref = y.ref AND x.ref = empty" the server itself puts "y.ref = empty"
+ * on the other side through the equivalence class.  For "x.ref <> empty"
+ * it does not: equivalence classes carry equalities only, so y keeps its
+ * empty rows.  Every row that passes the join has y.ref = x.ref, so
+ * "y.ref <> empty" could be added to y, and the same holds for any
+ * restriction that rejects the empty value (NONE state) and for an inner
+ * join with a key column, which never holds the empty value.  Such a
+ * derived filter would drop the empty rows of y in its scan instead of
+ * carrying them through the plan up to this join: fewer rows to hash,
+ * sort or join with other tables before, and correct row counts on the
+ * way.  It is not done, because it needs a rewrite of the query tree
+ * (no planner hook sits between the distribution of restrictions and the
+ * size estimates of base relations), and a benchmark showed few joins in
+ * which it would matter.
+ *
  * Copyright (c) 2026, Andrei Lepikhov
  *
  *-------------------------------------------------------------------------
