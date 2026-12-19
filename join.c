@@ -138,10 +138,16 @@ typedef struct McvPair
  * same columns many times (every parameterized path re-estimates its
  * clauses), and an MCV list of a few thousand values is worth parsing once.
  *
- * The cache is per backend.  An entry goes stale when its pg_statistic row
- * is invalidated (ANALYZE, a dropped table); stale entries and the whole
- * cache past STAT_CACHE_LIMIT are freed at the start of the next estimate,
- * never in the middle of one, so a Side may point into an entry.
+ * The cache is per backend.  An entry is dropped when its pg_statistic row
+ * is invalidated (ANALYZE, a dropped table).  1C sessions create, analyze
+ * and drop temporary tables all the time, and every backend receives the
+ * invalidations of all of them, so the callback must cost nothing for rows
+ * the cache does not hold: it looks the hash value up in an index of the
+ * hash values the cache holds and only notes a match.  Noted entries, and
+ * the whole cache past STAT_CACHE_LIMIT, are freed at the start of the next
+ * estimate, never in the middle of one, so a Side may point into an entry.
+ * (Scanning the cache on every invalidation cost up to a second of planning
+ * on a busy 1C load.)
  */
 typedef struct StatKey
 {
@@ -154,7 +160,7 @@ typedef struct ColStats
 {
 	StatKey		key;			/* hash key: zeroed, then filled */
 	uint32		hash;			/* syscache hash of the pg_statistic row */
-	bool		stale;
+	bool		broken;			/* parsing failed half-way */
 	MemoryContext cxt;			/* holds the arrays below */
 	double		nullfrac;
 	double		empty_mcv;		/* -1: the empty value is not an MCV */
@@ -168,18 +174,25 @@ typedef struct ColStats
 } ColStats;
 
 #define STAT_CACHE_LIMIT	(32 * 1024 * 1024)
+#define MAX_PENDING			256
+
+/* how many entries of the cache have a hash value */
+typedef struct HashCount
+{
+	uint32		hash;
+	int			n;
+} HashCount;
 
 static MemoryContext stat_cxt = NULL;
 static HTAB *stat_cache = NULL;
-static List *stat_garbage = NIL;	/* contexts of replaced entries */
+static HTAB *stat_hashes = NULL;
+static uint32 pending[MAX_PENDING];	/* invalidated hash values we hold */
+static int	npending = 0;
 static bool stat_reset = false;
 
 static void
 stat_inval(Datum arg, int cacheid, uint32 hashvalue)
 {
-	HASH_SEQ_STATUS st;
-	ColStats   *e;
-
 	if (stat_cache == NULL)
 		return;
 	if (hashvalue == 0)
@@ -187,18 +200,39 @@ stat_inval(Datum arg, int cacheid, uint32 hashvalue)
 		stat_reset = true;
 		return;
 	}
-	hash_seq_init(&st, stat_cache);
-	while ((e = hash_seq_search(&st)) != NULL)
-		if (e->hash == hashvalue)
-			e->stale = true;
+	if (hash_search(stat_hashes, &hashvalue, HASH_FIND, NULL) == NULL)
+		return;
+	if (npending < MAX_PENDING)
+		pending[npending++] = hashvalue;
+	else
+		stat_reset = true;
 }
 
-/* free what went stale since the last estimate; called before any lookup */
+static void
+count_hash(uint32 hash, int delta)
+{
+	bool		found;
+	HashCount  *h = hash_search(stat_hashes, &hash, HASH_ENTER, &found);
+
+	if (!found)
+		h->n = 0;
+	h->n += delta;
+	if (h->n <= 0)
+		hash_search(stat_hashes, &hash, HASH_REMOVE, NULL);
+}
+
+static void
+drop_entry(ColStats *e)
+{
+	count_hash(e->hash, -1);
+	MemoryContextDelete(e->cxt);
+	hash_search(stat_cache, &e->key, HASH_REMOVE, NULL);
+}
+
+/* free what was invalidated since the last estimate; before any lookup */
 static void
 stat_cache_begin(void)
 {
-	ListCell   *lc;
-
 	if (stat_cxt == NULL)
 	{
 		if (CacheMemoryContext == NULL)
@@ -207,16 +241,32 @@ stat_cache_begin(void)
 										 ALLOCSET_DEFAULT_SIZES);
 		CacheRegisterSyscacheCallback(STATRELATTINH, stat_inval, (Datum) 0);
 	}
-	foreach(lc, stat_garbage)
-		MemoryContextDelete((MemoryContext) lfirst(lc));
-	list_free(stat_garbage);
-	stat_garbage = NIL;
 	if (stat_cache != NULL &&
 		(stat_reset || MemoryContextMemAllocated(stat_cxt, true) > STAT_CACHE_LIMIT))
 	{
 		MemoryContextReset(stat_cxt);
 		stat_cache = NULL;
+		stat_hashes = NULL;
 	}
+	else if (npending > 0)
+	{
+		HASH_SEQ_STATUS st;
+		ColStats   *e;
+
+		hash_seq_init(&st, stat_cache);
+		while ((e = hash_seq_search(&st)) != NULL)
+		{
+			for (int i = 0; i < npending; i++)
+			{
+				if (e->hash == pending[i])
+				{
+					drop_entry(e);	/* removing the current one is allowed */
+					break;
+				}
+			}
+		}
+	}
+	npending = 0;
 	stat_reset = false;
 	if (stat_cache == NULL)
 	{
@@ -227,6 +277,11 @@ stat_cache_begin(void)
 		ctl.hcxt = stat_cxt;
 		stat_cache = hash_create("pg_1cref statistics", 256, &ctl,
 								 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		ctl.keysize = sizeof(uint32);
+		ctl.entrysize = sizeof(HashCount);
+		ctl.hcxt = stat_cxt;
+		stat_hashes = hash_create("pg_1cref statistics hashes", 256, &ctl,
+								  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	}
 }
 
@@ -293,15 +348,13 @@ col_stats(Side *s, HeapTuple st)
 	key.att = s->att;
 	key.inh = s->inh;
 	e = hash_search(stat_cache, &key, HASH_ENTER, &found);
-	if (found && !e->stale)
+	if (found && !e->broken)
 		return e;
 	if (found)
 	{
-		/* a Side of this estimate may still point into it: free it later */
-		MemoryContext old = MemoryContextSwitchTo(CacheMemoryContext);
-
-		stat_garbage = lappend(stat_garbage, e->cxt);
-		MemoryContextSwitchTo(old);
+		/* an error left it half-built; no Side points into it */
+		count_hash(e->hash, -1);
+		MemoryContextDelete(e->cxt);
 	}
 
 	memset((char *) e + sizeof(StatKey), 0, sizeof(ColStats) - sizeof(StatKey));
@@ -309,9 +362,10 @@ col_stats(Side *s, HeapTuple st)
 									Int16GetDatum(s->att), BoolGetDatum(s->inh));
 	e->cxt = AllocSetContextCreate(stat_cxt, "pg_1cref column statistics",
 								   ALLOCSET_SMALL_SIZES);
-	e->stale = true;			/* until parsed: an error leaves it stale */
+	count_hash(e->hash, 1);
+	e->broken = true;			/* until parsed */
 	parse_stats(e, st);
-	e->stale = false;
+	e->broken = false;
 	return e;
 }
 
