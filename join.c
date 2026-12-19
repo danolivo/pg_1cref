@@ -53,13 +53,8 @@
 #include "varatt.h"
 #include "nodes/pathnodes.h"
 #include "optimizer/pathnode.h"
-#include "utils/catcache.h"
-#include "utils/hsearch.h"
-#include "utils/inval.h"
 #include "utils/lsyscache.h"
-#include "utils/memutils.h"
 #include "utils/selfuncs.h"
-#include "utils/syscache.h"
 
 #include "pg_1cref.h"
 
@@ -71,7 +66,6 @@ typedef struct Side
 	VariableStatData vd;
 	Oid			relid;			/* table of the column */
 	AttrNumber	att;
-	bool		inh;			/* statistics with inheritance children */
 	bool		is_ref;			/* a single-kind reference */
 	bool		is_key;			/* the object id of its table */
 
@@ -83,12 +77,19 @@ typedef struct Side
 	double		tuples;			/* rows of the table */
 	double		rows;			/* rows after its own restrictions */
 
-	/* MCV list without the empty value, sorted by value */
-	int			nmcv;
+	/*
+	 * The MCV slot of the column, kept for the join estimate; the list
+	 * without the empty value, sorted by value, is built from it only when
+	 * MCV lists are matched (sort_mcv()).
+	 */
+	AttStatsSlot sl;
+	bool		have_sl;
+	int			nmcv;			/* MCVs without the empty value */
+	double		mcvsum;
+	bool		sorted;
 	bytea	  **mcv;
 	double	   *mcvfreq;
 	int		   *mcvrank;		/* position in the list by frequency */
-	double		mcvsum;
 	double		fscale;			/* MCV frequencies are of all rows; the share
 								 * among the rows a restriction leaves */
 } Side;
@@ -132,241 +133,50 @@ typedef struct McvPair
 } McvPair;
 
 /*
- * The statistics of a column, parsed once: null fraction, the empty share if
- * it is an MCV, whether the histogram starts with the empty value, and the
- * MCV list without it, sorted by value.  Planning a 1C query asks about the
- * same columns many times (every parameterized path re-estimates its
- * clauses), and an MCV list of a few thousand values is worth parsing once.
- *
- * The cache is per backend.  An entry is dropped when its pg_statistic row
- * is invalidated (ANALYZE, a dropped table).  1C sessions create, analyze
- * and drop temporary tables all the time, and every backend receives the
- * invalidations of all of them, so the callback must cost nothing for rows
- * the cache does not hold: it looks the hash value up in an index of the
- * hash values the cache holds and only notes a match.  Noted entries, and
- * the whole cache past STAT_CACHE_LIMIT, are freed at the start of the next
- * estimate, never in the middle of one, so a Side may point into an entry.
- * (Scanning the cache on every invalidation cost up to a second of planning
- * on a busy 1C load.)
+ * The MCV list of a side without the empty value, sorted by value, for
+ * matching two lists by a merge.  Built from the slot read by load_side(),
+ * once per estimate of a clause: the result goes into the RestrictInfo
+ * cache, as the server's own estimate does.
  */
-typedef struct StatKey
-{
-	Oid			relid;
-	AttrNumber	att;
-	bool		inh;
-} StatKey;
-
-typedef struct ColStats
-{
-	StatKey		key;			/* hash key: zeroed, then filled */
-	uint32		hash;			/* syscache hash of the pg_statistic row */
-	bool		broken;			/* parsing failed half-way */
-	MemoryContext cxt;			/* holds the arrays below */
-	double		nullfrac;
-	double		empty_mcv;		/* -1: the empty value is not an MCV */
-	bool		hist_empty;		/* the histogram starts with it */
-	double		mcvsum;
-	double		mcvmin;			/* the rarest MCV */
-	int			nmcv;
-	bytea	  **mcv;
-	double	   *mcvfreq;
-	int		   *mcvrank;
-} ColStats;
-
-#define STAT_CACHE_LIMIT	(32 * 1024 * 1024)
-#define MAX_PENDING			256
-
-/* how many entries of the cache have a hash value */
-typedef struct HashCount
-{
-	uint32		hash;
-	int			n;
-} HashCount;
-
-static MemoryContext stat_cxt = NULL;
-static HTAB *stat_cache = NULL;
-static HTAB *stat_hashes = NULL;
-static uint32 pending[MAX_PENDING];	/* invalidated hash values we hold */
-static int	npending = 0;
-static bool stat_reset = false;
-
 static void
-stat_inval(Datum arg, int cacheid, uint32 hashvalue)
+sort_mcv(Side *s)
 {
-	if (stat_cache == NULL)
-		return;
-	if (hashvalue == 0)
-	{
-		stat_reset = true;
-		return;
-	}
-	if (hash_search(stat_hashes, &hashvalue, HASH_FIND, NULL) == NULL)
-		return;
-	if (npending < MAX_PENDING)
-		pending[npending++] = hashvalue;
-	else
-		stat_reset = true;
-}
-
-static void
-count_hash(uint32 hash, int delta)
-{
-	bool		found;
-	HashCount  *h = hash_search(stat_hashes, &hash, HASH_ENTER, &found);
-
-	if (!found)
-		h->n = 0;
-	h->n += delta;
-	if (h->n <= 0)
-		hash_search(stat_hashes, &hash, HASH_REMOVE, NULL);
-}
-
-static void
-drop_entry(ColStats *e)
-{
-	count_hash(e->hash, -1);
-	MemoryContextDelete(e->cxt);
-	hash_search(stat_cache, &e->key, HASH_REMOVE, NULL);
-}
-
-/* free what was invalidated since the last estimate; before any lookup */
-static void
-stat_cache_begin(void)
-{
-	if (stat_cxt == NULL)
-	{
-		if (CacheMemoryContext == NULL)
-			CreateCacheMemoryContext();
-		stat_cxt = AllocSetContextCreate(CacheMemoryContext, "pg_1cref statistics",
-										 ALLOCSET_DEFAULT_SIZES);
-		CacheRegisterSyscacheCallback(STATRELATTINH, stat_inval, (Datum) 0);
-	}
-	if (stat_cache != NULL &&
-		(stat_reset || MemoryContextMemAllocated(stat_cxt, true) > STAT_CACHE_LIMIT))
-	{
-		MemoryContextReset(stat_cxt);
-		stat_cache = NULL;
-		stat_hashes = NULL;
-	}
-	else if (npending > 0)
-	{
-		HASH_SEQ_STATUS st;
-		ColStats   *e;
-
-		hash_seq_init(&st, stat_cache);
-		while ((e = hash_seq_search(&st)) != NULL)
-		{
-			for (int i = 0; i < npending; i++)
-			{
-				if (e->hash == pending[i])
-				{
-					drop_entry(e);	/* removing the current one is allowed */
-					break;
-				}
-			}
-		}
-	}
-	npending = 0;
-	stat_reset = false;
-	if (stat_cache == NULL)
-	{
-		HASHCTL		ctl;
-
-		ctl.keysize = sizeof(StatKey);
-		ctl.entrysize = sizeof(ColStats);
-		ctl.hcxt = stat_cxt;
-		stat_cache = hash_create("pg_1cref statistics", 256, &ctl,
-								 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-		ctl.keysize = sizeof(uint32);
-		ctl.entrysize = sizeof(HashCount);
-		ctl.hcxt = stat_cxt;
-		stat_hashes = hash_create("pg_1cref statistics hashes", 256, &ctl,
-								  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	}
-}
-
-static void
-parse_stats(ColStats *e, HeapTuple st)
-{
-	AttStatsSlot sl;
 	McvPair    *p;
-	MemoryContext old = MemoryContextSwitchTo(e->cxt);
+	int			n = 0;
 
-	e->nullfrac = ((Form_pg_statistic) GETSTRUCT(st))->stanullfrac;
-	e->empty_mcv = -1;
-	e->mcvmin = 1.0;
-	if (get_attstatsslot(&sl, st, STATISTIC_KIND_MCV, InvalidOid,
-						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+	if (s->sorted || s->nmcv == 0)
+		return;
+	p = palloc(sizeof(McvPair) * s->nmcv);
+	for (int i = 0; i < s->sl.nvalues; i++)
 	{
-		e->mcv = palloc(sizeof(bytea *) * Max(sl.nvalues, 1));
-		e->mcvfreq = palloc(sizeof(double) * Max(sl.nvalues, 1));
-		e->mcvrank = palloc(sizeof(int) * Max(sl.nvalues, 1));
-		p = palloc(sizeof(McvPair) * Max(sl.nvalues, 1));
-		for (int i = 0; i < sl.nvalues; i++)
-		{
-			if (is_empty_ref(sl.values[i]))
-			{
-				e->empty_mcv = sl.numbers[i];
-				continue;
-			}
-			p[e->nmcv].v = DatumGetByteaPCopy(sl.values[i]);
-			p[e->nmcv].f = sl.numbers[i];
-			p[e->nmcv].rank = e->nmcv;
-			e->mcvsum += sl.numbers[i];
-			e->mcvmin = Min(e->mcvmin, sl.numbers[i]);
-			e->nmcv++;
-		}
-		free_attstatsslot(&sl);
-		qsort(p, e->nmcv, sizeof(McvPair), bytea_cmp);
-		for (int i = 0; i < e->nmcv; i++)
-		{
-			e->mcv[i] = p[i].v;
-			e->mcvfreq[i] = p[i].f;
-			e->mcvrank[i] = p[i].rank;
-		}
-		pfree(p);
+		if (is_empty_ref(s->sl.values[i]))
+			continue;
+		p[n].v = DatumGetByteaPP(s->sl.values[i]);
+		p[n].f = s->sl.numbers[i];
+		p[n].rank = n;
+		n++;
 	}
-	if (e->empty_mcv < 0 &&
-		get_attstatsslot(&sl, st, STATISTIC_KIND_HISTOGRAM, InvalidOid,
-						 ATTSTATSSLOT_VALUES))
+	qsort(p, n, sizeof(McvPair), bytea_cmp);
+	s->mcv = palloc(sizeof(bytea *) * n);
+	s->mcvfreq = palloc(sizeof(double) * n);
+	s->mcvrank = palloc(sizeof(int) * n);
+	for (int i = 0; i < n; i++)
 	{
-		e->hist_empty = (sl.nvalues > 0 && is_empty_ref(sl.values[0]));
-		free_attstatsslot(&sl);
+		s->mcv[i] = p[i].v;
+		s->mcvfreq[i] = p[i].f;
+		s->mcvrank[i] = p[i].rank;
 	}
-	MemoryContextSwitchTo(old);
+	pfree(p);
+	s->nmcv = n;
+	s->sorted = true;
 }
 
-static ColStats *
-col_stats(Side *s, HeapTuple st)
+static void
+free_side(Side *s)
 {
-	StatKey		key;
-	ColStats   *e;
-	bool		found;
-
-	memset(&key, 0, sizeof(key));
-	key.relid = s->relid;
-	key.att = s->att;
-	key.inh = s->inh;
-	e = hash_search(stat_cache, &key, HASH_ENTER, &found);
-	if (found && !e->broken)
-		return e;
-	if (found)
-	{
-		/* an error left it half-built; no Side points into it */
-		count_hash(e->hash, -1);
-		MemoryContextDelete(e->cxt);
-	}
-
-	memset((char *) e + sizeof(StatKey), 0, sizeof(ColStats) - sizeof(StatKey));
-	e->hash = GetSysCacheHashValue3(STATRELATTINH, ObjectIdGetDatum(s->relid),
-									Int16GetDatum(s->att), BoolGetDatum(s->inh));
-	e->cxt = AllocSetContextCreate(stat_cxt, "pg_1cref column statistics",
-								   ALLOCSET_SMALL_SIZES);
-	count_hash(e->hash, 1);
-	e->broken = true;			/* until parsed */
-	parse_stats(e, st);
-	e->broken = false;
-	return e;
+	if (s->have_sl)
+		free_attstatsslot(&s->sl);
+	s->have_sl = false;
 }
 
 /*
@@ -381,7 +191,8 @@ load_side(PlannerInfo *root, Side *s)
 	HeapTuple	st = s->vd.statsTuple;
 	bool		isdefault;
 	double		nd;
-	ColStats   *cs;
+	double		empty_mcv = -1;
+	double		mcvmin = 1.0;
 
 	if (s->vd.rel == NULL || s->vd.rel->tuples <= 0)
 		return false;
@@ -396,25 +207,48 @@ load_side(PlannerInfo *root, Side *s)
 	if (!HeapTupleIsValid(st) || isdefault)
 		return false;
 
-	cs = col_stats(s, st);
-	s->nullfrac = cs->nullfrac;
-	s->nmcv = cs->nmcv;
-	s->mcv = cs->mcv;
-	s->mcvfreq = cs->mcvfreq;
-	s->mcvrank = cs->mcvrank;
-	s->mcvsum = cs->mcvsum;
-	if (cs->empty_mcv >= 0)
-		s->empty = cs->empty_mcv;
-	else if (cs->hist_empty && nd > s->nmcv)
+	s->nullfrac = ((Form_pg_statistic) GETSTRUCT(st))->stanullfrac;
+
+	/* the empty share: an MCV, or the first histogram bound */
+	if (get_attstatsslot(&s->sl, st, STATISTIC_KIND_MCV, InvalidOid,
+						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
 	{
-		/*
-		 * The empty value is the least one: the histogram starts with it.
-		 * Its share is then a guess, that of an average non-MCV value, and
-		 * not more than that of the rarest MCV.
-		 */
-		s->empty = Max(0.0, 1.0 - s->nullfrac - s->mcvsum) / (nd - s->nmcv);
-		if (s->nmcv > 0)
-			s->empty = Min(s->empty, cs->mcvmin);
+		s->have_sl = true;
+		mcvmin = 1.0;
+		for (int i = 0; i < s->sl.nvalues; i++)
+		{
+			if (is_empty_ref(s->sl.values[i]))
+			{
+				empty_mcv = s->sl.numbers[i];
+				continue;
+			}
+			s->nmcv++;
+			s->mcvsum += s->sl.numbers[i];
+			mcvmin = Min(mcvmin, s->sl.numbers[i]);
+		}
+	}
+	if (empty_mcv >= 0)
+		s->empty = empty_mcv;
+	else if (nd > s->nmcv)
+	{
+		AttStatsSlot hs;
+
+		if (get_attstatsslot(&hs, st, STATISTIC_KIND_HISTOGRAM, InvalidOid,
+							 ATTSTATSSLOT_VALUES))
+		{
+			/*
+			 * The empty value is the least one: the histogram starts with
+			 * it.  Its share is then a guess, that of an average non-MCV
+			 * value, and not more than that of the rarest MCV.
+			 */
+			if (hs.nvalues > 0 && is_empty_ref(hs.values[0]))
+			{
+				s->empty = Max(0.0, 1.0 - s->nullfrac - s->mcvsum) / (nd - s->nmcv);
+				if (s->nmcv > 0)
+					s->empty = Min(s->empty, mcvmin);
+			}
+			free_attstatsslot(&hs);
+		}
 	}
 	s->filled = Max(0.0, 1.0 - s->nullfrac - s->empty);
 	s->nd_filled = Max(1.0, nd - (s->empty > 0 ? 1 : 0));
@@ -469,6 +303,8 @@ filled_inner(Side *a, Side *b)
 
 	if (a->nmcv == 0 || b->nmcv == 0)
 		return a->filled * b->filled / Max(a->nd_filled, b->nd_filled);
+	sort_mcv(a);
+	sort_mcv(b);
 
 	while (i < a->nmcv && j < b->nmcv)
 	{
@@ -532,6 +368,8 @@ filled_semi(Side *o, Side *i)
 
 	if (o->nmcv == 0 || i->nmcv == 0)
 		return (nd_o <= nd_i) ? o->filled : o->filled * nd_i / nd_o;
+	sort_mcv(o);
+	sort_mcv(i);
 
 	/* of i's MCVs, only as many of the most common as i can still hold */
 	clamped = (int) Min((double) i->nmcv, nd_i);
@@ -631,7 +469,6 @@ identify(PlannerInfo *root, Side *s)
 		return false;
 	s->relid = rte->relid;
 	s->att = var->varattno;
-	s->inh = rte->inh;
 	c = p1c_ref_cols(s->relid);
 	s->is_ref = p1c_is_ref(c, s->att);
 	s->is_key = (s->att > 0 && s->att == c->key);
@@ -713,7 +550,6 @@ p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause, JoinType jointype,
 	init_side(&s1, &vd1);
 	init_side(&s2, &vd2);
 
-	stat_cache_begin();
 	if (identify(root, &s1) && identify(root, &s2) && covered(&s1, &s2) &&
 		load_side(root, &s1) && load_side(root, &s2))
 	{
@@ -735,6 +571,8 @@ p1c_join_clause_sel(PlannerInfo *root, OpExpr *clause, JoinType jointype,
 		sel = clause_sel(o, i, jointype);
 	}
 
+	free_side(&s1);
+	free_side(&s2);
 	ReleaseVariableStats(vd1);
 	ReleaseVariableStats(vd2);
 	if (sel < 0)
@@ -765,7 +603,6 @@ p1c_param_clause_sel(PlannerInfo *root, OpExpr *clause, int varRelid)
 	init_side(&s1, &vd1);
 	init_side(&s2, &vd2);
 
-	stat_cache_begin();
 	if (identify(root, &s1) && identify(root, &s2) && covered(&s1, &s2))
 	{
 		Var		   *v1 = (Var *) s1.vd.var;
@@ -790,6 +627,8 @@ p1c_param_clause_sel(PlannerInfo *root, OpExpr *clause, int varRelid)
 			sel = probe_sel(scan, outer);
 	}
 
+	free_side(&s1);
+	free_side(&s2);
 	ReleaseVariableStats(vd1);
 	ReleaseVariableStats(vd2);
 	if (sel < 0)
