@@ -34,10 +34,12 @@
  * derived filter would drop the empty rows of y in its scan instead of
  * carrying them through the plan up to this join: fewer rows to hash,
  * sort or join with other tables before, and correct row counts on the
- * way.  It is not done, because it needs a rewrite of the query tree
- * (no planner hook sits between the distribution of restrictions and the
- * size estimates of base relations), and a benchmark showed few joins in
- * which it would matter.
+ * way.
+ *
+ * TODO: derive such filters.  It needs a rewrite of the query tree before
+ * planning (no planner hook sits between the distribution of restrictions
+ * and the size estimates of base relations), so it waits for a workload in
+ * which enough joins would benefit.
  *
  * Copyright (c) 2026, Andrei Lepikhov
  *
