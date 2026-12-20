@@ -1,0 +1,105 @@
+--
+-- pg_1cref.parallel_io_concurrency: divide the disk cost of parallel index
+-- and bitmap heap scans by min(parallel divisor, k).
+--
+SHOW pg_1cref.parallel_io_concurrency;
+ pg_1cref.parallel_io_concurrency 
+----------------------------------
+ 0
+(1 row)
+
+CREATE TABLE pio (k int, x int, pad text);
+INSERT INTO pio SELECT (i * 7919) % 200000, i, repeat('x', 100)
+FROM generate_series(0, 199999) i;
+CREATE INDEX pio_k ON pio (k);
+CREATE TABLE pio_outer (k int);
+INSERT INTO pio_outer SELECT i * 1000 FROM generate_series(0, 99) i;
+VACUUM ANALYZE pio, pio_outer;
+-- total cost of the first plan node of a type, parallel-aware or not
+CREATE FUNCTION pio_cost(q text, ntype text, paware bool) RETURNS numeric LANGUAGE plpgsql AS $$
+DECLARE p jsonb;
+BEGIN
+	EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO p;
+	RETURN (jsonb_path_query_first(p,
+		'$.** ? (@."Node Type" == $t && @."Parallel Aware" == $a)."Total Cost"',
+		jsonb_build_object('t', ntype, 'a', paware)))::numeric;
+END $$;
+-- that cost with the setting at k, minus the cost with it off
+CREATE FUNCTION pio_delta(q text, ntype text, paware bool, k int DEFAULT 4)
+RETURNS numeric LANGUAGE plpgsql AS $$
+DECLARE c_off numeric; c_on numeric;
+BEGIN
+	PERFORM set_config('pg_1cref.parallel_io_concurrency', '0', true);
+	c_off := pio_cost(q, ntype, paware);
+	PERFORM set_config('pg_1cref.parallel_io_concurrency', k::text, true);
+	c_on := pio_cost(q, ntype, paware);
+	RETURN c_on - c_off;
+END $$;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET min_parallel_index_scan_size = 0;
+SET max_parallel_workers_per_gather = 4;
+SET parallel_leader_participation = off;
+-- parallel index scan: cheaper
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Index Scan', true) < 0 AS pindex_cheaper;
+ pindex_cheaper 
+----------------
+ t
+(1 row)
+
+-- k = 1: unchanged
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Index Scan', true, 1) = 0 AS k1_same;
+ k1_same 
+---------
+ t
+(1 row)
+
+-- parallel bitmap heap scan: cheaper
+SET enable_indexscan = off;
+SET enable_bitmapscan = on;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Bitmap Heap Scan', true) < 0 AS pbitmap_cheaper;
+ pbitmap_cheaper 
+-----------------
+ t
+(1 row)
+
+-- parallel seq scan: unchanged
+SET enable_bitmapscan = off;
+SET enable_seqscan = on;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Seq Scan', true) = 0 AS pseq_same;
+ pseq_same 
+-----------
+ t
+(1 row)
+
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+-- serial index scan: unchanged
+SET max_parallel_workers_per_gather = 0;
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Index Scan', false) = 0 AS serial_same;
+ serial_same 
+-------------
+ t
+(1 row)
+
+-- inner side of a nested loop over a parallel outer: unchanged
+SET max_parallel_workers_per_gather = 4;
+SET enable_seqscan = on;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_material = off;
+SET enable_memoize = off;
+SELECT pio_delta($$SELECT p.pad FROM pio_outer o JOIN pio p ON p.k = o.k$$, 'Index Scan', false) = 0 AS nl_inner_same;
+ nl_inner_same 
+---------------
+ t
+(1 row)
+
+RESET ALL;
+DROP TABLE pio, pio_outer;
+DROP FUNCTION pio_delta(text, text, bool, int), pio_cost(text, text, bool);

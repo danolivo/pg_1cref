@@ -108,4 +108,10 @@ extern Selectivity p1c_clauselist(PlannerInfo *root, List *clauses,
  */
 extern void p1c_indexcorr_init(void);
 
+/* ------------------------------------------------------------------------
+ * Disk cost of parallel index and bitmap heap scans (parallelio.c)
+ * ------------------------------------------------------------------------
+ */
+extern void p1c_parallelio_init(void);
+
 #endif							/* PG_1CREF_H */

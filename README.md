@@ -72,6 +72,7 @@ The control file sets `module_pathname = 'pg_1cref'` without `$libdir`, so the m
 | --- | --- | --- |
 | `pg_1cref.enabled` | `on` | estimate reference clauses; off passes every list through unchanged |
 | `pg_1cref.index_correlation` | `off` | where a btree index's correlation comes from: `off`, `skip_dense` (= `on`), `skip_constant`, `first_unfixed` (see below) |
+| `pg_1cref.parallel_io_concurrency` | `0` | how many concurrent reads the storage serves; above 1, parallel index and bitmap heap scans divide their disk cost among up to this many workers (see below) |
 
 ## Index correlation (`indexcorr.c`)
 
@@ -86,6 +87,14 @@ The module wraps `IndexOptInfo->amcostestimate` of btree indexes from `get_relat
 | `first_unfixed` | the first key column not fixed by an equality.  Comparison only: underestimates heap pages for a fixed prefix scattered over the table. |
 
 When nothing is skipped, or everything, the server's value stays.  Known limits: correlation stands in for clustering, as in the server; none of the rules models how many heap blocks hold the small group fetched by a parameterized probe (a per-prefix clustering factor would), and `min_IO_cost` still assumes the fixed subset fills its own pages.  With `client_min_messages = debug2` each override is traced.
+
+## Parallel I/O (`parallelio.c`)
+
+Separate from the rest and off by default; a test variant for the cost model.  `cost_index()` and `cost_bitmap_heap_scan()` divide only the CPU part of a partial path among the workers; each worker still pays the whole disk part.  A parameterized index scan on the inner side of a Nested Loop over a parallel outer is charged per outer row of one participant, so its disk cost is divided among the workers implicitly.  The planner therefore prefers many index probes under a parallel Nested Loop to a Parallel Index Scan under a Hash Join, although both read in parallel.
+
+With `pg_1cref.parallel_io_concurrency = k`, `set_rel_pathlist_hook` costs the partial index and bitmap heap paths of a base relation again with `random_page_cost` and `seq_page_cost` divided by `min(parallel divisor, k)`, then sorts and prunes the partial path list again.  Parallel sequential scans keep their cost: they read ahead already in a single process.
+
+Known limits: a tablespace with its own page costs is costed as before; a partial index path pruned when it was added, by the old costs and without useful pathkeys, does not come back; in a parallel bitmap heap scan only the heap part is divided, since the leader alone builds the bitmap.  With `client_min_messages = debug2` each re-costed path is traced.
 
 ## Functions
 

@@ -105,6 +105,7 @@ _PG_init(void)
 							 NULL, NULL, NULL);
 
 	p1c_indexcorr_init();
+	p1c_parallelio_init();
 
 	MarkGUCPrefixReserved(MODULE_NAME);
 
