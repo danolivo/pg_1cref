@@ -71,6 +71,13 @@ The control file sets `module_pathname = 'pg_1cref'` without `$libdir`, so the m
 | GUC | Default | Meaning |
 | --- | --- | --- |
 | `pg_1cref.enabled` | `on` | estimate reference clauses; off passes every list through unchanged |
+| `pg_1cref.index_correlation` | `off` | take a btree index's correlation from its first column not fixed by an equality (see below) |
+
+## Index correlation (`indexcorr.c`)
+
+Separate from the reference estimator and off by default.  `btcostestimate()` takes an index's ordering correlation from its first column (times 0.75 for a multi-column index).  Every 1C index starts with the data separator, a one-valued column with correlation 1, so every index looks well ordered and the heap side of an index scan gets a discount whatever the real order of the next column.
+
+Within one scan, leading columns fixed by an equality (to a constant, or to the outer value of a parameterized scan) are constant, and the heap is visited in the order of the first column that is not fixed.  With the setting on, the correlation comes from that column, times 0.75 if more key columns follow it.  When no leading column is fixed, or all are, the server's value stays.  The module wraps `IndexOptInfo->amcostestimate` of btree indexes from `get_relation_info_hook` and changes only the correlation output.
 
 ## Functions
 

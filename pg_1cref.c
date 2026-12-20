@@ -104,6 +104,8 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
+	p1c_indexcorr_init();
+
 	MarkGUCPrefixReserved(MODULE_NAME);
 
 	p1c_install_detour();

@@ -102,4 +102,10 @@ extern Selectivity p1c_clauselist(PlannerInfo *root, List *clauses,
 								  SpecialJoinInfo *sjinfo,
 								  bool use_extended_stats);
 
+/* ------------------------------------------------------------------------
+ * Index correlation past equality-fixed leading columns (indexcorr.c)
+ * ------------------------------------------------------------------------
+ */
+extern void p1c_indexcorr_init(void);
+
 #endif							/* PG_1CREF_H */
