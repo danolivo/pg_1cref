@@ -71,13 +71,21 @@ The control file sets `module_pathname = 'pg_1cref'` without `$libdir`, so the m
 | GUC | Default | Meaning |
 | --- | --- | --- |
 | `pg_1cref.enabled` | `on` | estimate reference clauses; off passes every list through unchanged |
-| `pg_1cref.index_correlation` | `off` | take a btree index's correlation from its first column not fixed by an equality (see below) |
+| `pg_1cref.index_correlation` | `off` | where a btree index's correlation comes from: `off`, `skip_dense` (= `on`), `skip_constant`, `first_unfixed` (see below) |
 
 ## Index correlation (`indexcorr.c`)
 
-Separate from the reference estimator and off by default.  `btcostestimate()` takes an index's ordering correlation from its first column (times 0.75 for a multi-column index).  Every 1C index starts with the data separator, a one-valued column with correlation 1, so every index looks well ordered and the heap side of an index scan gets a discount whatever the real order of the next column.
+Separate from the reference estimator and off by default; a test variant for working out the cost model.  `btcostestimate()` takes an index's ordering correlation from its first key column (times 0.75 for a multi-column index).  Every 1C index starts with the data separator, a one-valued column whose correlation is 1 — an ANALYZE artifact, since ties are broken by tuple position — so every index gets the heap discount of a well-ordered one whatever the real order of the data.
 
-Within one scan, leading columns fixed by an equality (to a constant, or to the outer value of a parameterized scan) are constant, and the heap is visited in the order of the first column that is not fixed.  With the setting on, the correlation comes from that column, times 0.75 if more key columns follow it.  When no leading column is fixed, or all are, the server's value stays.  The module wraps `IndexOptInfo->amcostestimate` of btree indexes from `get_relation_info_hook` and changes only the correlation output.
+The module wraps `IndexOptInfo->amcostestimate` of btree indexes from `get_relation_info_hook` and changes only the correlation output.  Rules:
+
+| Rule | Correlation taken from |
+| --- | --- |
+| `skip_dense` (`on`) | the first key column that is neither one-valued nor fixed by an equality on a dense subset (selectivity × tuples per page ≥ 1), × 0.75 if more key columns follow.  A dense fixed subset is visited in the order of the next column; a sparse one is packed (or not) as its own column says. |
+| `skip_constant` | the first key column that is not one-valued, × 0.75 if more follow: the server's rule without the artifact.  An upper bound on ref-led indexes. |
+| `first_unfixed` | the first key column not fixed by an equality.  Comparison only: underestimates heap pages for a fixed prefix scattered over the table. |
+
+When nothing is skipped, or everything, the server's value stays.  Known limits: correlation stands in for clustering, as in the server; none of the rules models how many heap blocks hold the small group fetched by a parameterized probe (a per-prefix clustering factor would), and `min_IO_cost` still assumes the fixed subset fills its own pages.  With `client_min_messages = debug2` each override is traced.
 
 ## Functions
 
