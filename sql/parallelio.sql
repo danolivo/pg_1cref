@@ -44,6 +44,15 @@ SET parallel_leader_participation = off;
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
 SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Index Scan', true) < 0 AS pindex_cheaper;
+-- full index scan (no index clauses, read for its order): unchanged
+-- (dear CPU makes the parallel path win; without the check its cost drops)
+SET enable_sort = off;
+SET enable_hashagg = off;
+SET cpu_tuple_cost = 0.5;
+SELECT pio_delta($$SELECT k, max(pad) FROM pio GROUP BY k$$, 'Index Scan', true) = 0 AS pfull_same;
+RESET enable_sort;
+RESET enable_hashagg;
+RESET cpu_tuple_cost;
 -- k = 1: unchanged
 SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Index Scan', true, 1) = 0 AS k1_same;
 -- parallel bitmap heap scan: cheaper
