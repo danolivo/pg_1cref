@@ -120,6 +120,14 @@ SET enable_bitmapscan = off;
 SET max_parallel_workers_per_gather = 0;
 SET enable_seqscan = off;
 SELECT pio_fdelta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Index Scan', false) > 0 AS sf_serial_dearer;
+-- a sequential scan the index path pruned while cheaper comes back
+SET enable_seqscan = on;
+SET pg_1cref.serial_random_page_factor = 1;
+SELECT pio_cost($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Seq Scan', false) IS NULL AS sf_index_at_1;
+SET pg_1cref.serial_random_page_factor = 50;
+SELECT pio_cost($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Seq Scan', false) IS NOT NULL AS sf_seqscan_back;
+RESET pg_1cref.serial_random_page_factor;
+SET enable_seqscan = off;
 -- parallel index scan: as before
 SET max_parallel_workers_per_gather = 4;
 SELECT pio_fdelta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Index Scan', true) = 0 AS sf_parallel_same;

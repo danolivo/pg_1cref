@@ -44,9 +44,13 @@
  * probe of a nested loop about 3 times more: each probe is a random read
  * that waits for the disk alone, while random_page_cost prices it as if
  * reads overlapped.  Parallel index and sequential scans are balanced with
- * each other.  So statements are planned with random_page_cost raised m
- * times, and recost() gives the partial index and bitmap paths the user's
- * value back.
+ * each other.  So set_rel_pathlist_hook costs the serial index paths of a
+ * base relation again with random_page_cost raised m times, parameterized
+ * ones with their loop count, and offers the sequential scan again in case
+ * an index path pruned it while cheaper.  Partial paths keep their cost:
+ * raising the page cost while all paths are built would let a parallel
+ * sequential scan prune a partial index path that never gets its price
+ * back.  Bitmap heap paths are not raised.
  *
  * Both are off by default.
  *
@@ -61,7 +65,6 @@
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
-#include "optimizer/planner.h"
 #include "parser/parsetree.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -72,15 +75,6 @@ static int	p1c_parallel_io_concurrency = 0;
 static double p1c_parallel_io_max_selectivity = 0.5;
 static double p1c_serial_random_page_factor = 1.0;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
-static planner_hook_type prev_planner_hook = NULL;
-
-/*
- * While a statement is planned with serial_random_page_factor in force,
- * random_page_cost holds the raised value and base_random_page_cost the
- * user's one.
- */
-static bool raised = false;
-static double base_random_page_cost = 0.0;
 
 /* as get_parallel_divisor() in costsize.c, which is static */
 static double
@@ -98,11 +92,7 @@ parallel_divisor(Path *path)
 	return divisor;
 }
 
-/*
- * Cost the partial path again: with random_page_cost back at the user's
- * value if serial_random_page_factor raised it, and with the page costs
- * divided by k_eff if parallel_io_concurrency applies to the path.
- */
+/* cost the partial path again with page costs divided by k_eff */
 static bool
 recost(PlannerInfo *root, RelOptInfo *rel, Path *path)
 {
@@ -110,7 +100,6 @@ recost(PlannerInfo *root, RelOptInfo *rel, Path *path)
 	Selectivity sel;
 	double		save_random = random_page_cost;
 	double		save_seq = seq_page_cost;
-	double		base_random = raised ? base_random_page_cost : random_page_cost;
 	bool		temp;
 	Cost		old_total = path->total_cost;
 
@@ -151,12 +140,12 @@ recost(PlannerInfo *root, RelOptInfo *rel, Path *path)
 		k_eff = Max(1.0, Min(parallel_divisor(path),
 							 (double) p1c_parallel_io_concurrency));
 
-	if (k_eff <= 1.0 && !raised)
+	if (k_eff <= 1.0)
 		return false;
 
 	PG_TRY();
 	{
-		random_page_cost = base_random / k_eff;
+		random_page_cost = save_random / k_eff;
 		seq_page_cost = save_seq / k_eff;
 
 		if (IsA(path, IndexPath))
@@ -179,7 +168,72 @@ recost(PlannerInfo *root, RelOptInfo *rel, Path *path)
 		 IsA(path, IndexPath) ?
 		 get_rel_name(((IndexPath *) path)->indexinfo->indexoid) : "bitmap heap",
 		 get_rel_name(planner_rt_fetch(rel->relid, root)->relid),
-		 path->parallel_workers, k_eff, base_random / k_eff, old_total, path->total_cost);
+		 path->parallel_workers, k_eff, save_random / k_eff, old_total, path->total_cost);
+	return true;
+}
+
+/*
+ * The number of probes a parameterized path is costed for, as
+ * get_loop_count() in indxpath.c, which is static.  The adjustment for an
+ * outer relation on the inside of a semijoin is left out, so the count may
+ * come out higher than the server's.
+ */
+static double
+loop_count(PlannerInfo *root, Index cur_relid, Relids outer_relids)
+{
+	double		result = 0.0;
+	int			outer_relid = -1;
+
+	if (outer_relids == NULL)
+		return 1.0;
+
+	while ((outer_relid = bms_next_member(outer_relids, outer_relid)) >= 0)
+	{
+		RelOptInfo *outer_rel;
+
+		if (outer_relid >= root->simple_rel_array_size)
+			continue;
+		outer_rel = root->simple_rel_array[outer_relid];
+		if (outer_rel == NULL || IS_DUMMY_REL(outer_rel) || outer_rel->rows <= 0)
+			continue;
+		if (result == 0.0 || result > outer_rel->rows)
+			result = outer_rel->rows;
+	}
+	return (result > 0.0) ? result : 1.0;
+}
+
+/*
+ * Cost a serial index path again with random_page_cost raised by
+ * serial_random_page_factor.
+ */
+static bool
+inflate(PlannerInfo *root, RelOptInfo *rel, Path *path)
+{
+	IndexPath  *ipath;
+	double		save_random = random_page_cost;
+	Cost		old_total = path->total_cost;
+	double		loops;
+
+	if (!IsA(path, IndexPath) || path->parallel_aware)
+		return false;
+	ipath = (IndexPath *) path;
+	loops = loop_count(root, rel->relid, PATH_REQ_OUTER(path));
+
+	PG_TRY();
+	{
+		random_page_cost = save_random * p1c_serial_random_page_factor;
+		cost_index(ipath, root, loops, false);
+	}
+	PG_FINALLY();
+	{
+		random_page_cost = save_random;
+	}
+	PG_END_TRY();
+
+	elog(DEBUG2, "pg_1cref serial_random_page_factor: %s %s, loops %.0f, cost %.2f -> %.2f",
+		 get_rel_name(ipath->indexinfo->indexoid),
+		 get_rel_name(planner_rt_fetch(rel->relid, root)->relid),
+		 loops, old_total, path->total_cost);
 	return true;
 }
 
@@ -189,17 +243,53 @@ p1c_parallelio_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 {
 	List	   *paths;
 	ListCell   *lc;
-	bool		changed = false;
+	bool		changed;
 
 	if (prev_set_rel_pathlist_hook)
 		prev_set_rel_pathlist_hook(root, rel, rti, rte);
 
-	if ((p1c_parallel_io_concurrency <= 1 && !raised) ||
-		rel->partial_pathlist == NIL ||
-		(rel->reloptkind != RELOPT_BASEREL &&
-		 rel->reloptkind != RELOPT_OTHER_MEMBER_REL))
+	if (rel->reloptkind != RELOPT_BASEREL &&
+		rel->reloptkind != RELOPT_OTHER_MEMBER_REL)
 		return;
 
+	/* serial index paths, the parameterized probes among them, dearer */
+	if (p1c_serial_random_page_factor > 1.0 && rel->pathlist != NIL)
+	{
+		bool		has_seqscan = false;
+
+		changed = false;
+		foreach(lc, rel->pathlist)
+		{
+			Path	   *path = (Path *) lfirst(lc);
+
+			changed |= inflate(root, rel, path);
+			if (path->pathtype == T_SeqScan && path->param_info == NULL)
+				has_seqscan = true;
+		}
+		if (changed)
+		{
+			paths = rel->pathlist;
+			rel->pathlist = NIL;
+			foreach(lc, paths)
+				add_path(rel, (Path *) lfirst(lc));
+			list_free(paths);
+
+			/*
+			 * An index path may have pruned the sequential scan while it was
+			 * cheaper; offer the sequential scan again.
+			 */
+			if (!has_seqscan && rte->rtekind == RTE_RELATION &&
+				rte->tablesample == NULL && !rte->inh &&
+				rte->relkind != RELKIND_FOREIGN_TABLE)
+				add_path(rel, create_seqscan_path(root, rel, rel->lateral_relids, 0));
+		}
+	}
+
+	/* partial index and bitmap paths cheaper by concurrent reads */
+	if (p1c_parallel_io_concurrency <= 1 || rel->partial_pathlist == NIL)
+		return;
+
+	changed = false;
 	foreach(lc, rel->partial_pathlist)
 		changed |= recost(root, rel, (Path *) lfirst(lc));
 	if (!changed)
@@ -211,49 +301,6 @@ p1c_parallelio_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 	foreach(lc, paths)
 		add_partial_path(rel, (Path *) lfirst(lc));
 	list_free(paths);
-}
-
-/*
- * Plan with random_page_cost multiplied by serial_random_page_factor.  The
- * partial paths get the user's value back in recost(), so the raise reaches
- * only the serial index and bitmap paths, among them the parameterized
- * probes of a nested loop.
- */
-static PlannedStmt *
-p1c_parallelio_planner(Query *parse, const char *query_string,
-					   int cursorOptions, ParamListInfo boundParams)
-{
-	PlannedStmt *result;
-
-	if (p1c_serial_random_page_factor == 1.0 || raised)
-	{
-		if (prev_planner_hook)
-			return prev_planner_hook(parse, query_string, cursorOptions,
-									 boundParams);
-		return standard_planner(parse, query_string, cursorOptions,
-								boundParams);
-	}
-
-	base_random_page_cost = random_page_cost;
-	raised = true;
-	PG_TRY();
-	{
-		random_page_cost = base_random_page_cost * p1c_serial_random_page_factor;
-		if (prev_planner_hook)
-			result = prev_planner_hook(parse, query_string, cursorOptions,
-									   boundParams);
-		else
-			result = standard_planner(parse, query_string, cursorOptions,
-									  boundParams);
-	}
-	PG_FINALLY();
-	{
-		random_page_cost = base_random_page_cost;
-		raised = false;
-	}
-	PG_END_TRY();
-
-	return result;
 }
 
 void
@@ -278,7 +325,7 @@ p1c_parallelio_init(void)
 							 NULL, NULL, NULL);
 
 	DefineCustomRealVariable(MODULE_NAME ".serial_random_page_factor",
-							 "Multiply random_page_cost by this factor for serial index and bitmap scans.",
+							 "Multiply random_page_cost by this factor for serial index scans.",
 							 "Random reads of a serial scan wait for the disk one by one; 1 keeps the server's costing.",
 							 &p1c_serial_random_page_factor,
 							 1.0, 1.0, 100.0,
@@ -286,8 +333,6 @@ p1c_parallelio_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
-	prev_planner_hook = planner_hook;
-	planner_hook = p1c_parallelio_planner;
 	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
 	set_rel_pathlist_hook = p1c_parallelio_set_rel_pathlist;
 }
