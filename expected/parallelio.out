@@ -149,5 +149,85 @@ SELECT pio_delta($$SELECT p.pad FROM pio_outer o JOIN pio p ON p.k = o.k$$, 'Ind
 (1 row)
 
 RESET ALL;
+--
+-- pg_1cref.serial_random_page_factor: serial index paths dearer, parallel
+-- ones and sequential scans as before.
+--
+SHOW pg_1cref.serial_random_page_factor;
+ pg_1cref.serial_random_page_factor 
+------------------------------------
+ 1
+(1 row)
+
+CREATE FUNCTION pio_fdelta(q text, ntype text, paware bool, f float8 DEFAULT 3)
+RETURNS numeric LANGUAGE plpgsql AS $$
+DECLARE c_off numeric; c_on numeric;
+BEGIN
+	PERFORM set_config('pg_1cref.serial_random_page_factor', '1', true);
+	c_off := pio_cost(q, ntype, paware);
+	PERFORM set_config('pg_1cref.serial_random_page_factor', f::text, true);
+	c_on := pio_cost(q, ntype, paware);
+	RETURN c_on - c_off;
+END $$;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET min_parallel_index_scan_size = 0;
+SET parallel_leader_participation = off;
+SET cpu_tuple_cost = 0.5;
+SET enable_bitmapscan = off;
+-- serial index scan: dearer
+SET max_parallel_workers_per_gather = 0;
+SET enable_seqscan = off;
+SELECT pio_fdelta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Index Scan', false) > 0 AS sf_serial_dearer;
+ sf_serial_dearer 
+------------------
+ t
+(1 row)
+
+-- parallel index scan: as before
+SET max_parallel_workers_per_gather = 4;
+SELECT pio_fdelta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Index Scan', true) = 0 AS sf_parallel_same;
+ sf_parallel_same 
+------------------
+ t
+(1 row)
+
+-- parallel sequential scan: as before
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SELECT pio_fdelta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Seq Scan', true) = 0 AS sf_pseq_same;
+ sf_pseq_same 
+--------------
+ t
+(1 row)
+
+RESET enable_indexscan;
+-- parameterized probe of a nested loop: dearer
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_material = off;
+SET enable_memoize = off;
+SELECT pio_fdelta($$SELECT p.pad FROM pio_outer o JOIN pio p ON p.k = o.k$$, 'Index Scan', false) > 0 AS sf_nl_inner_dearer;
+ sf_nl_inner_dearer 
+--------------------
+ t
+(1 row)
+
+-- random_page_cost is back after planning
+SET pg_1cref.serial_random_page_factor = 3;
+SELECT count(*) FROM pio WHERE k = 1;
+ count 
+-------
+     1
+(1 row)
+
+SHOW random_page_cost;
+ random_page_cost 
+------------------
+ 4
+(1 row)
+
+RESET ALL;
 DROP TABLE pio, pio_outer;
-DROP FUNCTION pio_delta(text, text, bool, int), pio_cost(text, text, bool);
+DROP FUNCTION pio_delta(text, text, bool, int), pio_fdelta(text, text, bool, float8), pio_cost(text, text, bool);
