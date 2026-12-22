@@ -22,11 +22,13 @@
  * sequential scans are left alone: they read ahead, through the OS or a
  * read stream, already in a single process.
  *
- * Only sparse scans are recosted, those that fetch fewer tuples than the
- * heap has pages.  A denser scan revisits pages, which the model counts once
- * while every tuple pins its buffer again; divided, its disk part would make
- * it beat parallel sequential scans that are many times faster.  Full index
- * scans fall here, and so do scans whose only index clause is always true.
+ * Temporary tables are not recosted: their pages are in local buffers, with
+ * no disk reads to overlap.  Nor are dense scans, whose index clauses select
+ * at least pg_1cref.parallel_io_max_selectivity of the table (default 0.5):
+ * they revisit heap pages, which the model counts once while every tuple
+ * pins its buffer again, and divided, their disk part would make them beat
+ * parallel sequential scans that are many times faster.  Full index scans
+ * fall here, and so do scans whose only index clause is always true.
  *
  * Limits.  The page costs are taken from the GUCs, so a tablespace with
  * its own random_page_cost or seq_page_cost is costed as before.  Partial
@@ -43,6 +45,7 @@
  */
 #include "postgres.h"
 
+#include "catalog/pg_class.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
@@ -54,6 +57,7 @@
 #include "pg_1cref.h"
 
 static int	p1c_parallel_io_concurrency = 0;
+static double p1c_parallel_io_max_selectivity = 0.5;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 
 /* as get_parallel_divisor() in costsize.c, which is static */
@@ -88,16 +92,22 @@ recost(PlannerInfo *root, RelOptInfo *rel, Path *path)
 		return false;
 
 	/*
-	 * Recost only sparse scans, which fetch fewer tuples than the heap has
-	 * pages.  There the heap I/O is random reads of distinct pages, and
-	 * concurrent workers do overlap them.  A dense scan revisits pages: the
-	 * model counts each page once, while every tuple pins its buffer again,
-	 * and with the disk part divided such a scan beats a parallel sequential
+	 * Leave temporary tables alone: their pages live in local buffers, and
+	 * there is no disk read for the workers to overlap.
+	 */
+	if (get_rel_persistence(planner_rt_fetch(rel->relid, root)->relid) ==
+		RELPERSISTENCE_TEMP)
+		return false;
+
+	/*
+	 * Leave dense scans alone too, those whose index clauses select at least
+	 * parallel_io_max_selectivity of the table.  Such a scan revisits heap
+	 * pages, which the model counts once while every tuple pins its buffer
+	 * again, and with the disk part divided it beats a parallel sequential
 	 * scan that runs many times faster.  A full index scan is the extreme
 	 * case, and so is one whose only index clause is always true, like the
-	 * data-area separator that leads every 1C index.  A dense bitmap scan
-	 * reads its pages in order, as a sequential scan does, and is left alone
-	 * for the same reason.
+	 * data-area separator that leads every 1C index: the presence of index
+	 * clauses says nothing, their selectivity does.
 	 */
 	if (IsA(path, IndexPath))
 		sel = ((IndexPath *) path)->indexselectivity;
@@ -108,7 +118,7 @@ recost(PlannerInfo *root, RelOptInfo *rel, Path *path)
 		cost_bitmap_tree_node(((BitmapHeapPath *) path)->bitmapqual,
 							  &bitmap_cost, &sel);
 	}
-	if (sel * rel->tuples >= rel->pages)
+	if (sel >= p1c_parallel_io_max_selectivity)
 		return false;
 
 	k_eff = Min(parallel_divisor(path), (double) p1c_parallel_io_concurrency);
@@ -184,6 +194,15 @@ p1c_parallelio_init(void)
 							PGC_USERSET,
 							0,
 							NULL, NULL, NULL);
+
+	DefineCustomRealVariable(MODULE_NAME ".parallel_io_max_selectivity",
+							 "Recost only parallel index and bitmap heap scans that select less than this fraction of the table.",
+							 "Denser scans revisit heap pages, which the model counts once.",
+							 &p1c_parallel_io_max_selectivity,
+							 0.5, 0.0, 1.0,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
 
 	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
 	set_rel_pathlist_hook = p1c_parallelio_set_rel_pathlist;

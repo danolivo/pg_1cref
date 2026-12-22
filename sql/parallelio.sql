@@ -3,8 +3,9 @@
 -- and bitmap heap scans by min(parallel divisor, k).
 --
 SHOW pg_1cref.parallel_io_concurrency;
+SHOW pg_1cref.parallel_io_max_selectivity;
 
--- about 9 rows per page: a range of 2000 keys is sparse, 29000 is dense.
+-- about 9 rows per page; a range of 2000 keys selects 5% of the table, 29000 keys 72%.
 -- sep is always 0, like the 1C data-area separator that leads every index.
 CREATE TABLE pio (sep int, k int, x int, pad text);
 INSERT INTO pio SELECT 0, (i * 7919) % 40000, i, repeat('x', 800)
@@ -48,8 +49,12 @@ SET cpu_tuple_cost = 0.5;
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
 SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Index Scan', true) < 0 AS pindex_cheaper;
--- dense range: unchanged
+-- dense range (selectivity >= parallel_io_max_selectivity): unchanged
 SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 30000$$, 'Index Scan', true) = 0 AS pdense_same;
+-- ... unless the threshold is raised
+SET pg_1cref.parallel_io_max_selectivity = 1.0;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 30000$$, 'Index Scan', true) < 0 AS pdense_cheaper_at_1;
+RESET pg_1cref.parallel_io_max_selectivity;
 -- full index scan (no index clauses, read for its order): unchanged
 SET enable_sort = off;
 SET enable_hashagg = off;
