@@ -4,12 +4,14 @@
 --
 SHOW pg_1cref.parallel_io_concurrency;
 
-CREATE TABLE pio (k int, x int, pad text);
-INSERT INTO pio SELECT (i * 7919) % 200000, i, repeat('x', 100)
-FROM generate_series(0, 199999) i;
+-- about 9 rows per page: a range of 2000 keys is sparse, 29000 is dense.
+-- sep is always 0, like the 1C data-area separator that leads every index.
+CREATE TABLE pio (sep int, k int, x int, pad text);
+INSERT INTO pio SELECT 0, (i * 7919) % 40000, i, repeat('x', 800)
+FROM generate_series(0, 39999) i;
 CREATE INDEX pio_k ON pio (k);
 CREATE TABLE pio_outer (k int);
-INSERT INTO pio_outer SELECT i * 1000 FROM generate_series(0, 99) i;
+INSERT INTO pio_outer SELECT i * 400 FROM generate_series(0, 99) i;
 VACUUM ANALYZE pio, pio_outer;
 
 -- total cost of the first plan node of a type, parallel-aware or not
@@ -39,37 +41,44 @@ SET min_parallel_table_scan_size = 0;
 SET min_parallel_index_scan_size = 0;
 SET max_parallel_workers_per_gather = 4;
 SET parallel_leader_participation = off;
+-- dear CPU, so that parallel plans win with the setting off as well
+SET cpu_tuple_cost = 0.5;
 
 -- parallel index scan: cheaper
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
-SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Index Scan', true) < 0 AS pindex_cheaper;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Index Scan', true) < 0 AS pindex_cheaper;
+-- dense range: unchanged
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 30000$$, 'Index Scan', true) = 0 AS pdense_same;
 -- full index scan (no index clauses, read for its order): unchanged
--- (dear CPU makes the parallel path win; without the check its cost drops)
 SET enable_sort = off;
 SET enable_hashagg = off;
-SET cpu_tuple_cost = 0.5;
 SELECT pio_delta($$SELECT k, max(pad) FROM pio GROUP BY k$$, 'Index Scan', true) = 0 AS pfull_same;
+-- the only index clause is always true: unchanged
+DROP INDEX pio_k;
+CREATE INDEX pio_sk ON pio (sep, k);
+SELECT pio_delta($$SELECT k, max(pad) FROM pio WHERE sep = 0 GROUP BY k$$, 'Index Scan', true) = 0 AS psep_same;
+DROP INDEX pio_sk;
+CREATE INDEX pio_k ON pio (k);
 RESET enable_sort;
 RESET enable_hashagg;
-RESET cpu_tuple_cost;
 -- k = 1: unchanged
-SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Index Scan', true, 1) = 0 AS k1_same;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Index Scan', true, 1) = 0 AS k1_same;
 -- parallel bitmap heap scan: cheaper
 SET enable_indexscan = off;
 SET enable_bitmapscan = on;
-SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Bitmap Heap Scan', true) < 0 AS pbitmap_cheaper;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Bitmap Heap Scan', true) < 0 AS pbitmap_cheaper;
 -- parallel seq scan: unchanged
 SET enable_bitmapscan = off;
 SET enable_seqscan = on;
-SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Seq Scan', true) = 0 AS pseq_same;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Seq Scan', true) = 0 AS pseq_same;
 RESET enable_indexscan;
 RESET enable_bitmapscan;
 -- serial index scan: unchanged
 SET max_parallel_workers_per_gather = 0;
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
-SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 60000$$, 'Index Scan', false) = 0 AS serial_same;
+SELECT pio_delta($$SELECT pad FROM pio WHERE k BETWEEN 1000 AND 3000$$, 'Index Scan', false) = 0 AS serial_same;
 -- inner side of a nested loop over a parallel outer: unchanged
 SET max_parallel_workers_per_gather = 4;
 SET enable_seqscan = on;

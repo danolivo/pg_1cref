@@ -22,10 +22,11 @@
  * sequential scans are left alone: they read ahead, through the OS or a
  * read stream, already in a single process.
  *
- * Partial index scans without index clauses, which read the whole table in
- * index order, are not recosted: the model counts their heap pages as if
- * each were read once, and with the disk part divided they would replace
- * parallel sequential scans that are many times faster.
+ * Only sparse scans are recosted, those that fetch fewer tuples than the
+ * heap has pages.  A denser scan revisits pages, which the model counts once
+ * while every tuple pins its buffer again; divided, its disk part would make
+ * it beat parallel sequential scans that are many times faster.  Full index
+ * scans fall here, and so do scans whose only index clause is always true.
  *
  * Limits.  The page costs are taken from the GUCs, so a tablespace with
  * its own random_page_cost or seq_page_cost is costed as before.  Partial
@@ -76,6 +77,7 @@ static bool
 recost(PlannerInfo *root, RelOptInfo *rel, Path *path)
 {
 	double		k_eff;
+	Selectivity sel;
 	double		save_random = random_page_cost;
 	double		save_seq = seq_page_cost;
 	Cost		old_total = path->total_cost;
@@ -86,13 +88,27 @@ recost(PlannerInfo *root, RelOptInfo *rel, Path *path)
 		return false;
 
 	/*
-	 * A full index scan, one without index clauses, reads the whole heap in
-	 * index order.  Its heap I/O is estimated as if every page were read once,
-	 * while each tuple pins its buffer again; with the disk part divided such
-	 * a scan wins over a parallel sequential scan and loses badly at run time.
-	 * Leave it alone: only scans that read a part of the table are recosted.
+	 * Recost only sparse scans, which fetch fewer tuples than the heap has
+	 * pages.  There the heap I/O is random reads of distinct pages, and
+	 * concurrent workers do overlap them.  A dense scan revisits pages: the
+	 * model counts each page once, while every tuple pins its buffer again,
+	 * and with the disk part divided such a scan beats a parallel sequential
+	 * scan that runs many times faster.  A full index scan is the extreme
+	 * case, and so is one whose only index clause is always true, like the
+	 * data-area separator that leads every 1C index.  A dense bitmap scan
+	 * reads its pages in order, as a sequential scan does, and is left alone
+	 * for the same reason.
 	 */
-	if (IsA(path, IndexPath) && ((IndexPath *) path)->indexclauses == NIL)
+	if (IsA(path, IndexPath))
+		sel = ((IndexPath *) path)->indexselectivity;
+	else
+	{
+		Cost		bitmap_cost;
+
+		cost_bitmap_tree_node(((BitmapHeapPath *) path)->bitmapqual,
+							  &bitmap_cost, &sel);
+	}
+	if (sel * rel->tuples >= rel->pages)
 		return false;
 
 	k_eff = Min(parallel_divisor(path), (double) p1c_parallel_io_concurrency);
